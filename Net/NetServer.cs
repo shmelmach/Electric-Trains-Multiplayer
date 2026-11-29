@@ -1,0 +1,321 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+
+namespace ElectricTrainsLan.Net
+{
+    public enum ServerEventType
+    {
+        Connected,
+        Disconnected,
+        Message
+    }
+
+    public class ServerEvent
+    {
+        public ServerEventType Type;
+        public int PlayerId;
+        public byte[] Payload;
+        public string Error;
+    }
+
+    public class ClientConnection
+    {
+        public int Id;
+        public string Name = "";
+        public bool IsHost;
+        public bool Ready;
+        public bool HelloReceived;
+        public int LastSeenTicks;
+        public int PingMs = -1;
+
+        public TcpClient Tcp;
+        public NetworkStream Stream;
+        public BlockingCollection<byte[]> SendQueue = new BlockingCollection<byte[]>();
+        public Thread ReaderThread;
+        public Thread WriterThread;
+        public volatile bool Alive = true;
+        public int DisconnectRaised;
+
+        public void Close()
+        {
+            Alive = false;
+            try { if (Tcp != null) Tcp.Close(); } catch { }
+            try { SendQueue.CompleteAdding(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// TCP server used by the host. All Unity/game work happens on the main thread;
+    /// this class only deals with sockets and byte arrays.
+    /// </summary>
+    public class NetServer : IDisposable
+    {
+        private TcpListener listener;
+        private Thread acceptThread;
+        private volatile bool running;
+        private int nextPlayerId = 1;
+
+        private readonly ConcurrentDictionary<int, ClientConnection> clients =
+            new ConcurrentDictionary<int, ClientConnection>();
+
+        private readonly ConcurrentQueue<ServerEvent> events = new ConcurrentQueue<ServerEvent>();
+
+        public Action<string> Logger;
+
+        public int Port { get; private set; }
+
+        public bool Running
+        {
+            get { return running; }
+        }
+
+        public bool Start(int port, out string error)
+        {
+            error = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, port);
+                listener.ExclusiveAddressUse = true;
+                listener.Start();
+                Port = port;
+                running = true;
+                acceptThread = new Thread(AcceptLoop);
+                acceptThread.IsBackground = true;
+                acceptThread.Name = "ET-LAN-Accept";
+                acceptThread.Start();
+                Log("Server listening on port " + port);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Log("Server start failed: " + ex);
+                try { if (listener != null) listener.Stop(); } catch { }
+                listener = null;
+                return false;
+            }
+        }
+
+        public void Stop()
+        {
+            if (!running && listener == null) return;
+            running = false;
+            try { if (listener != null) listener.Stop(); } catch { }
+            listener = null;
+
+            foreach (ClientConnection c in clients.Values)
+            {
+                c.Close();
+            }
+
+            try
+            {
+                if (acceptThread != null) acceptThread.Join(500);
+            }
+            catch { }
+
+            foreach (ClientConnection c in clients.Values)
+            {
+                try { if (c.ReaderThread != null) c.ReaderThread.Join(300); } catch { }
+                try { if (c.WriterThread != null) c.WriterThread.Join(300); } catch { }
+            }
+
+            clients.Clear();
+            acceptThread = null;
+            Log("Server stopped");
+        }
+
+        public void Dispose()
+        {
+            Stop();
+        }
+
+        public List<ClientConnection> GetClients()
+        {
+            return new List<ClientConnection>(clients.Values);
+        }
+
+        public ClientConnection GetClient(int id)
+        {
+            ClientConnection c;
+            clients.TryGetValue(id, out c);
+            return c;
+        }
+
+        public void Send(int id, byte[] message)
+        {
+            ClientConnection c;
+            if (!clients.TryGetValue(id, out c) || c == null || !c.Alive) return;
+            try
+            {
+                c.SendQueue.Add(Protocol.Frame(message));
+            }
+            catch
+            {
+                // Queue completed / connection closed.
+            }
+        }
+
+        public void Broadcast(byte[] message, int exceptId = -1)
+        {
+            byte[] frame = Protocol.Frame(message);
+            foreach (ClientConnection c in clients.Values)
+            {
+                if (c == null || !c.Alive || c.Id == exceptId) continue;
+                try
+                {
+                    c.SendQueue.Add(frame);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        public bool TryDequeue(out ServerEvent ev)
+        {
+            return events.TryDequeue(out ev);
+        }
+
+        public void Disconnect(int id)
+        {
+            ClientConnection c;
+            if (clients.TryGetValue(id, out c) && c != null)
+            {
+                c.Close();
+            }
+        }
+
+        // ------------------------------------------------------------------ internals
+
+        private void AcceptLoop()
+        {
+            while (running)
+            {
+                TcpClient tcp = null;
+                try
+                {
+                    tcp = listener.AcceptTcpClient();
+                }
+                catch (Exception ex)
+                {
+                    if (!running) break;
+                    Log("Accept failed: " + ex.Message);
+                    continue;
+                }
+
+                try
+                {
+                    tcp.NoDelay = true;
+                    tcp.SendTimeout = 15000;
+                    tcp.ReceiveTimeout = 0;
+                    try { tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
+
+                    int id = Interlocked.Increment(ref nextPlayerId) - 1;
+                    ClientConnection conn = new ClientConnection();
+                    conn.Id = id;
+                    conn.Tcp = tcp;
+                    conn.Stream = tcp.GetStream();
+                    conn.LastSeenTicks = Environment.TickCount;
+
+                    clients[id] = conn;
+
+                    conn.ReaderThread = new Thread(() => ReadLoop(conn));
+                    conn.ReaderThread.IsBackground = true;
+                    conn.ReaderThread.Name = "ET-LAN-Read-" + id;
+                    conn.ReaderThread.Start();
+
+                    conn.WriterThread = new Thread(() => WriteLoop(conn));
+                    conn.WriterThread.IsBackground = true;
+                    conn.WriterThread.Name = "ET-LAN-Write-" + id;
+                    conn.WriterThread.Start();
+
+                    events.Enqueue(new ServerEvent
+                    {
+                        Type = ServerEventType.Connected,
+                        PlayerId = id
+                    });
+
+                    Log("Client socket accepted, id=" + id);
+                }
+                catch (Exception ex)
+                {
+                    Log("Client setup failed: " + ex);
+                    try { tcp.Close(); } catch { }
+                }
+            }
+        }
+
+        private void ReadLoop(ClientConnection conn)
+        {
+            try
+            {
+                while (running && conn.Alive)
+                {
+                    byte[] payload;
+                    if (!Protocol.ReadFrame(conn.Stream, out payload))
+                    {
+                        break;
+                    }
+
+                    conn.LastSeenTicks = Environment.TickCount;
+                    events.Enqueue(new ServerEvent
+                    {
+                        Type = ServerEventType.Message,
+                        PlayerId = conn.Id,
+                        Payload = payload
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                if (conn.Alive) Log("Read error id=" + conn.Id + ": " + ex.Message);
+            }
+
+            conn.Alive = false;
+            conn.Close();
+            RaiseDisconnected(conn);
+        }
+
+        private void WriteLoop(ClientConnection conn)
+        {
+            try
+            {
+                foreach (byte[] frame in conn.SendQueue.GetConsumingEnumerable())
+                {
+                    conn.Stream.Write(frame, 0, frame.Length);
+                    conn.Stream.Flush();
+                }
+            }
+            catch (Exception ex)
+            {
+                if (conn.Alive) Log("Write error id=" + conn.Id + ": " + ex.Message);
+            }
+
+            conn.Alive = false;
+            conn.Close();
+            RaiseDisconnected(conn);
+        }
+
+        private void RaiseDisconnected(ClientConnection conn)
+        {
+            if (Interlocked.Exchange(ref conn.DisconnectRaised, 1) != 0) return;
+            events.Enqueue(new ServerEvent
+            {
+                Type = ServerEventType.Disconnected,
+                PlayerId = conn.Id
+            });
+            Log("Client disconnected, id=" + conn.Id);
+        }
+
+        private void Log(string message)
+        {
+            Action<string> log = Logger;
+            if (log != null) log(message);
+        }
+    }
+}

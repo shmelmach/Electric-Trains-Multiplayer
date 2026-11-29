@@ -1,0 +1,369 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace ElectricTrainsLan.Game
+{
+    /// <summary>
+    /// Owns all visual ghost trains, remote minimap markers, and player name tags.
+    /// </summary>
+    public class GhostManager
+    {
+        private readonly Dictionary<int, GhostTrain> ghosts = new Dictionary<int, GhostTrain>();
+        private readonly Dictionary<int, GameObject> mapMarkers = new Dictionary<int, GameObject>();
+        private MainTrain template;
+        private GameObject cachedMainMarker;
+        private Camera cachedMinimapCamera;
+
+        public float InterpolationDelay = 0.12f;
+        public bool ShowNameTags = true;
+
+        private GUIStyle nameStyle;
+        private GUIStyle shadowStyle;
+
+        public MainTrain Template
+        {
+            get { return template; }
+        }
+
+        public int Count
+        {
+            get { return ghosts.Count; }
+        }
+
+        public void SetTemplate(MainTrain train)
+        {
+            if (template == train) return;
+            template = train;
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost != null) ghost.SetFallbackTemplate(train);
+            }
+        }
+
+        public void UpdatePlayerName(int playerId, string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            int key = playerId * 1000;
+            GhostTrain ghost;
+            if (ghosts.TryGetValue(key, out ghost) && ghost != null)
+            {
+                ghost.Name = name;
+            }
+        }
+
+        public void Apply(PlayerSnapshot snapshot, string playerName)
+        {
+            if (snapshot == null || snapshot.Wagons == null || snapshot.Wagons.Length == 0) return;
+            if (template == null) return;
+
+            int key = snapshot.PlayerId * 1000 + snapshot.TrainSlot;
+            GhostTrain ghost;
+            if (!ghosts.TryGetValue(key, out ghost) || ghost == null || !ghost.IsAlive)
+            {
+                ghost = new GhostTrain(template, snapshot.PlayerId, snapshot.TrainSlot, playerName, InterpolationDelay);
+                ghosts[key] = ghost;
+            }
+
+            if (snapshot.TrainSlot == 0 && !string.IsNullOrEmpty(playerName)) ghost.Name = playerName;
+            ghost.Apply(snapshot);
+
+            if (snapshot.TrainSlot == 0 && snapshot.Wagons.Length > 0)
+            {
+                RemoveOverlappingSpawnedGhost(snapshot.PlayerId, snapshot.Wagons[0].Position);
+            }
+        }
+
+        private void RemoveOverlappingSpawnedGhost(int playerId, Vector3 headPos)
+        {
+            List<int> toRemove = null;
+            foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
+            {
+                GhostTrain g = kv.Value;
+                if (g == null || g.PlayerId != playerId || g.TrainSlot < 16) continue;
+                Vector3 gPos;
+                Quaternion gRot;
+                if (g.TryGetHeadTransform(out gPos, out gRot) && (gPos - headPos).sqrMagnitude < 4f)
+                {
+                    if (toRemove == null) toRemove = new List<int>();
+                    g.Dispose();
+                    toRemove.Add(kv.Key);
+                }
+            }
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    ghosts.Remove(toRemove[i]);
+                }
+            }
+        }
+
+        public void RemoveSlot(int playerId, byte trainSlot)
+        {
+            int key = playerId * 1000 + trainSlot;
+            GhostTrain ghost;
+            if (ghosts.TryGetValue(key, out ghost))
+            {
+                if (ghost != null) ghost.Dispose();
+                ghosts.Remove(key);
+            }
+            if (trainSlot == 0)
+            {
+                DestroyMapMarker(playerId);
+            }
+        }
+
+        public void Remove(int playerId)
+        {
+            List<int> toRemove = new List<int>();
+            foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
+            {
+                if (kv.Value != null && kv.Value.PlayerId == playerId)
+                {
+                    kv.Value.Dispose();
+                    toRemove.Add(kv.Key);
+                }
+            }
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                ghosts.Remove(toRemove[i]);
+            }
+            DestroyMapMarker(playerId);
+        }
+
+        public void Clear()
+        {
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost != null) ghost.Dispose();
+            }
+            ghosts.Clear();
+
+            foreach (GameObject marker in mapMarkers.Values)
+            {
+                if (marker != null) Object.Destroy(marker);
+            }
+            mapMarkers.Clear();
+            cachedMainMarker = null;
+            cachedMinimapCamera = null;
+        }
+
+        public void Update()
+        {
+            if (ghosts.Count > 0)
+            {
+                foreach (GhostTrain ghost in ghosts.Values)
+                {
+                    if (ghost != null) ghost.Update();
+                }
+            }
+            UpdateMapMarkers();
+        }
+
+        private void UpdateMapMarkers()
+        {
+            controls ctrl = controls.CTRL;
+            bool mapOpen = ctrl != null && ctrl.minimap_enabled;
+
+            if (!mapOpen)
+            {
+                foreach (GameObject marker in mapMarkers.Values)
+                {
+                    if (marker != null && marker.activeSelf) marker.SetActive(false);
+                }
+                return;
+            }
+
+            if (cachedMainMarker == null)
+            {
+                cachedMainMarker = GameObject.Find("minimapMainTrain");
+            }
+            if (cachedMainMarker == null) return;
+
+            HashSet<int> activePlayers = new HashSet<int>();
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost == null || !ghost.IsAlive || ghost.TrainSlot != 0) continue;
+
+                Vector3 headPos;
+                Quaternion headRot;
+                if (!ghost.TryGetHeadTransform(out headPos, out headRot)) continue;
+
+                activePlayers.Add(ghost.PlayerId);
+                GameObject marker = GetOrCreateMapMarker(ghost.PlayerId, cachedMainMarker);
+                if (marker == null) continue;
+
+                Vector3 refPos = cachedMainMarker.transform.position;
+                marker.transform.position = new Vector3(headPos.x, refPos.y + 0.5f, headPos.z);
+                Vector3 euler = cachedMainMarker.transform.eulerAngles;
+                marker.transform.rotation = Quaternion.Euler(euler.x, headRot.eulerAngles.y, euler.z);
+                marker.transform.localScale = cachedMainMarker.transform.localScale;
+                if (!marker.activeSelf) marker.SetActive(true);
+            }
+
+            foreach (KeyValuePair<int, GameObject> kv in mapMarkers)
+            {
+                if (!activePlayers.Contains(kv.Key) && kv.Value != null && kv.Value.activeSelf)
+                {
+                    kv.Value.SetActive(false);
+                }
+            }
+        }
+
+        private GameObject GetOrCreateMapMarker(int playerId, GameObject mainMarker)
+        {
+            GameObject marker;
+            if (mapMarkers.TryGetValue(playerId, out marker) && marker != null)
+            {
+                return marker;
+            }
+
+            marker = Object.Instantiate(mainMarker, mainMarker.transform.parent);
+            marker.name = "LAN_MapMarker_" + playerId;
+            TintMapMarker(marker, new Color(0.15f, 0.9f, 1f, 1f));
+            mapMarkers[playerId] = marker;
+            return marker;
+        }
+
+        private static void TintMapMarker(GameObject marker, Color color)
+        {
+            Renderer[] renderers = marker.GetComponentsInChildren<Renderer>(true);
+            MaterialPropertyBlock block = new MaterialPropertyBlock();
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null) continue;
+                block.Clear();
+                r.GetPropertyBlock(block);
+                block.SetColor("_Color", color);
+                r.SetPropertyBlock(block);
+                if (r.material != null) r.material.color = color;
+            }
+
+            SpriteRenderer[] sprites = marker.GetComponentsInChildren<SpriteRenderer>(true);
+            for (int i = 0; i < sprites.Length; i++)
+            {
+                if (sprites[i] != null) sprites[i].color = color;
+            }
+        }
+
+        private void DestroyMapMarker(int playerId)
+        {
+            GameObject marker;
+            if (mapMarkers.TryGetValue(playerId, out marker))
+            {
+                if (marker != null) Object.Destroy(marker);
+                mapMarkers.Remove(playerId);
+            }
+        }
+
+        public void DrawNameTags()
+        {
+            if (!ShowNameTags || ghosts.Count == 0) return;
+
+            controls ctrl = controls.CTRL;
+            bool mapOpen = ctrl != null && ctrl.minimap_enabled;
+
+            Camera camera = null;
+            if (mapOpen)
+            {
+                if (cachedMinimapCamera == null)
+                {
+                    GameObject camObj = GameObject.Find("Camera_minimap");
+                    if (camObj != null) cachedMinimapCamera = camObj.GetComponent<Camera>();
+                }
+                camera = cachedMinimapCamera;
+                if (camera == null || camera.targetTexture != null) return;
+            }
+            else
+            {
+                camera = Camera.main;
+                if (camera == null)
+                {
+                    GameObject cameraObject = GameObject.Find("Main Camera");
+                    if (cameraObject != null) camera = cameraObject.GetComponent<Camera>();
+                }
+                if (camera == null) return;
+            }
+
+            EnsureStyles();
+
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost == null || !ghost.IsAlive || ghost.TrainSlot != 0) continue;
+
+                string displayName = ResolveDisplayName(ghost);
+                if (string.IsNullOrEmpty(displayName)) continue;
+
+                Vector3 screen;
+                if (mapOpen)
+                {
+                    GameObject marker;
+                    Vector3 headPos;
+                    Quaternion headRot;
+                    if (mapMarkers.TryGetValue(ghost.PlayerId, out marker) && marker != null)
+                    {
+                        screen = camera.WorldToScreenPoint(marker.transform.position);
+                    }
+                    else if (ghost.TryGetHeadTransform(out headPos, out headRot))
+                    {
+                        screen = camera.WorldToScreenPoint(new Vector3(headPos.x, 0f, headPos.z));
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                    if (screen.z <= 0f) continue;
+                    screen.y += 18f;
+                }
+                else
+                {
+                    if (!ghost.TryGetScreenNameTag(camera, out screen)) continue;
+                }
+
+                float x = screen.x;
+                float y = Screen.height - screen.y;
+                Rect rect = new Rect(x - 110f, y - 14f, 220f, 28f);
+
+                Color oldColor = GUI.color;
+                GUI.color = new Color(0f, 0f, 0f, 0.75f);
+                GUI.Label(new Rect(rect.x + 1f, rect.y + 1f, rect.width, rect.height), displayName, shadowStyle);
+                GUI.color = oldColor;
+                GUI.Label(rect, displayName, nameStyle);
+            }
+        }
+
+        private static string ResolveDisplayName(GhostTrain ghost)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null)
+            {
+                for (int i = 0; i < manager.Players.Count; i++)
+                {
+                    LanPlayer p = manager.Players[i];
+                    if (p != null && p.Id == ghost.PlayerId && !string.IsNullOrEmpty(p.Name))
+                    {
+                        ghost.Name = p.Name;
+                        return p.Name;
+                    }
+                }
+            }
+            return ghost.Name;
+        }
+
+        private void EnsureStyles()
+        {
+            if (nameStyle != null) return;
+
+            nameStyle = new GUIStyle(GUI.skin.label);
+            nameStyle.alignment = TextAnchor.MiddleCenter;
+            nameStyle.fontSize = 16;
+            nameStyle.fontStyle = FontStyle.Bold;
+            nameStyle.normal.textColor = new Color(1f, 0.92f, 0.55f);
+            nameStyle.wordWrap = false;
+
+            shadowStyle = new GUIStyle(nameStyle);
+            shadowStyle.normal.textColor = new Color(0f, 0f, 0f, 0.8f);
+        }
+    }
+}
