@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 3;
+        public const byte Version = 5;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -29,9 +29,25 @@ namespace ElectricTrainsLan.Net
         public const byte MsgTimeSync = 12;
         public const byte MsgRemoveSlot = 13;
         public const byte MsgAiTrains = 14;
+        public const byte MsgCollision = 15;
+        public const byte MsgAiCollision = 16;
+        public const byte MsgSwitchSync = 17;
+        public const byte MsgSwitchToggle = 18;
+        public const byte MsgClaimTrain = 19;
+        public const byte MsgTransferTrain = 20;
+        public const byte MsgAiSpawn = 21;
+        public const byte MsgCreateAi = 22;
+        public const byte MsgHorn = 23;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
+
+        public static bool IsStateFrame(byte[] frame)
+        {
+            if (frame == null || frame.Length < 5) return false;
+            byte t = frame[4];
+            return t == MsgState || t == MsgAiTrains;
+        }
 
         // ------------------------------------------------------------------ framing
 
@@ -197,44 +213,62 @@ namespace ElectricTrainsLan.Net
 
         public static byte[] State(PlayerSnapshot snapshot)
         {
-            return Build(MsgState, w =>
+            return Build(MsgState, w => WriteSnapshotBody(w, snapshot));
+        }
+
+        private static void WriteSnapshotBody(BinaryWriter w, PlayerSnapshot snapshot)
+        {
+            w.Write(snapshot.PlayerId);
+            w.Write(snapshot.TrainSlot);
+            w.Write(snapshot.SenderTime);
+            w.Write(snapshot.Speed);
+            byte flags = 0;
+            if (snapshot.Headlights) flags |= 1;
+            if (snapshot.InsideLights) flags |= 2;
+            if (snapshot.Doors) flags |= 4;
+            if (snapshot.Collided) flags |= 8;
+            if (snapshot.Reversed) flags |= 16;
+            if (snapshot.Switchable) flags |= 32;
+            w.Write(flags);
+            w.Write(snapshot.DoorAnim);
+            w.Write(snapshot.StationSide);
+            int count = snapshot.Wagons != null ? snapshot.Wagons.Length : 0;
+            if (count > MaxWagons) count = MaxWagons;
+            w.Write(snapshot.TrainName ?? "");
+            w.Write((ushort)count);
+            for (int i = 0; i < count; i++)
             {
-                w.Write(snapshot.PlayerId);
-                w.Write(snapshot.TrainSlot);
-                w.Write(snapshot.SenderTime);
-                w.Write(snapshot.Speed);
-                byte flags = 0;
-                if (snapshot.Headlights) flags |= 1;
-                if (snapshot.InsideLights) flags |= 2;
-                if (snapshot.Doors) flags |= 4;
-                if (snapshot.Collided) flags |= 8;
-                if (snapshot.Reversed) flags |= 16;
-                w.Write(flags);
-                int count = snapshot.Wagons != null ? snapshot.Wagons.Length : 0;
-                if (count > MaxWagons) count = MaxWagons;
-                w.Write(snapshot.TrainName ?? "");
-                w.Write((ushort)count);
-                for (int i = 0; i < count; i++)
-                {
-                    WagonTransform t = snapshot.Wagons[i];
-                    string visualName = (snapshot.WagonVisualNames != null && i < snapshot.WagonVisualNames.Length)
-                        ? (snapshot.WagonVisualNames[i] ?? "")
-                        : "";
-                    w.Write(visualName);
-                    w.Write(t.Position.x);
-                    w.Write(t.Position.y);
-                    w.Write(t.Position.z);
-                    w.Write(t.Rotation.x);
-                    w.Write(t.Rotation.y);
-                    w.Write(t.Rotation.z);
-                    w.Write(t.Rotation.w);
-                }
-            });
+                WagonTransform t = snapshot.Wagons[i];
+                string visualName = (snapshot.WagonVisualNames != null && i < snapshot.WagonVisualNames.Length)
+                    ? (snapshot.WagonVisualNames[i] ?? "")
+                    : "";
+                byte doorAnim = (snapshot.WagonDoorAnims != null && i < snapshot.WagonDoorAnims.Length)
+                    ? snapshot.WagonDoorAnims[i]
+                    : (byte)0;
+                sbyte doorSide = (snapshot.WagonDoorSides != null && i < snapshot.WagonDoorSides.Length)
+                    ? snapshot.WagonDoorSides[i]
+                    : (sbyte)0;
+                w.Write(visualName);
+                w.Write(doorAnim);
+                w.Write(doorSide);
+                w.Write(t.Position.x);
+                w.Write(t.Position.y);
+                w.Write(t.Position.z);
+                w.Write(t.Rotation.x);
+                w.Write(t.Rotation.y);
+                w.Write(t.Rotation.z);
+                w.Write(t.Rotation.w);
+            }
         }
 
         // ------------------------------------------------------------------ parsing
 
         public static PlayerSnapshot ParseState(BinaryReader r)
+        {
+            return ReadSnapshotBody(r);
+        }
+
+        private static PlayerSnapshot ReadSnapshotBody(BinaryReader r)
         {
             PlayerSnapshot s = new PlayerSnapshot();
             s.PlayerId = r.ReadInt32();
@@ -247,14 +281,21 @@ namespace ElectricTrainsLan.Net
             s.Doors = (flags & 4) != 0;
             s.Collided = (flags & 8) != 0;
             s.Reversed = (flags & 16) != 0;
+            s.Switchable = (flags & 32) != 0;
+            s.DoorAnim = r.ReadSingle();
+            s.StationSide = r.ReadSByte();
             s.TrainName = r.ReadString();
             int count = r.ReadUInt16();
             if (count > MaxWagons) throw new InvalidDataException("wagon count " + count);
             s.WagonVisualNames = new string[count];
+            s.WagonDoorAnims = new byte[count];
+            s.WagonDoorSides = new sbyte[count];
             s.Wagons = new WagonTransform[count];
             for (int i = 0; i < count; i++)
             {
                 s.WagonVisualNames[i] = r.ReadString();
+                s.WagonDoorAnims[i] = r.ReadByte();
+                s.WagonDoorSides[i] = r.ReadSByte();
                 WagonTransform t = new WagonTransform();
                 t.Position = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                 t.Rotation = new UnityEngine.Quaternion(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
@@ -279,8 +320,11 @@ namespace ElectricTrainsLan.Net
                     if (s.Collided) flags |= 2;
                     if (s.Headlights) flags |= 4;
                     if (s.InsideLights) flags |= 8;
+                    if (s.DoorsStatus) flags |= 16;
                     w.Write(flags);
                     w.Write(s.Speed);
+                    w.Write(s.DoorAnim);
+                    w.Write(s.StationSide);
 
                     int wCount = (s.Active && s.Wagons != null) ? s.Wagons.Length : 0;
                     if (wCount > MaxWagons) wCount = MaxWagons;
@@ -317,7 +361,10 @@ namespace ElectricTrainsLan.Net
                 s.Collided = (flags & 2) != 0;
                 s.Headlights = (flags & 4) != 0;
                 s.InsideLights = (flags & 8) != 0;
+                s.DoorsStatus = (flags & 16) != 0;
                 s.Speed = r.ReadSingle();
+                s.DoorAnim = r.ReadByte();
+                s.StationSide = r.ReadSByte();
 
                 int wCount = r.ReadUInt16();
                 if (wCount > MaxWagons) throw new InvalidDataException("ai wagon count " + wCount);
@@ -334,6 +381,240 @@ namespace ElectricTrainsLan.Net
                 list.Add(s);
             }
             return list;
+        }
+
+        public static byte[] Collision(int targetPlayerId, byte targetSlot, ushort targetWagonIndex, UnityEngine.Vector3 impactPoint)
+        {
+            return Build(MsgCollision, w =>
+            {
+                w.Write(targetPlayerId);
+                w.Write(targetSlot);
+                w.Write(targetWagonIndex);
+                w.Write(impactPoint.x);
+                w.Write(impactPoint.y);
+                w.Write(impactPoint.z);
+            });
+        }
+
+        public static byte[] AiCollision(string aiTrainName, ushort wagonIndex)
+        {
+            return Build(MsgAiCollision, w =>
+            {
+                w.Write(aiTrainName ?? "");
+                w.Write(wagonIndex);
+            });
+        }
+
+        public static byte[] SwitchSync(List<KeyValuePair<ushort, byte>> changes)
+        {
+            return Build(MsgSwitchSync, w =>
+            {
+                int count = changes != null ? changes.Count : 0;
+                w.Write((ushort)count);
+                for (int i = 0; i < count; i++)
+                {
+                    w.Write(changes[i].Key);
+                    w.Write(changes[i].Value);
+                }
+            });
+        }
+
+        public static byte[] SwitchToggle(ushort switchIndex, byte state)
+        {
+            return Build(MsgSwitchToggle, w =>
+            {
+                w.Write(switchIndex);
+                w.Write(state);
+            });
+        }
+
+        public static byte[] ClaimTrain(int requesterId, int targetOwnerId, byte targetSlot)
+        {
+            return Build(MsgClaimTrain, w =>
+            {
+                w.Write(requesterId);
+                w.Write(targetOwnerId);
+                w.Write(targetSlot);
+            });
+        }
+
+        public static byte[] TransferTrain(TrainTransferData data)
+        {
+            return Build(MsgTransferTrain, w => WriteTransferBody(w, data));
+        }
+
+        public static TrainTransferData ParseTransferTrain(BinaryReader r)
+        {
+            return ReadTransferBody(r);
+        }
+
+        private static void WriteTransferBody(BinaryWriter w, TrainTransferData data)
+        {
+            w.Write(data.TargetPlayerId);
+            w.Write(data.SourceOwnerId);
+            w.Write(data.SourceSlot);
+            w.Write(data.SourceName ?? "");
+            w.Write(data.TextureVersion);
+            w.Write(data.BornWagonCount);
+            w.Write(data.Cur);
+            w.Write(data.Increment);
+            w.Write(data.Pos.x);
+            w.Write(data.Pos.y);
+            w.Write(data.Pos.z);
+            w.Write(data.PosForReverse.x);
+            w.Write(data.PosForReverse.y);
+            w.Write(data.PosForReverse.z);
+            w.Write(data.Reversed);
+            w.Write(data.Headlights);
+            w.Write(data.InsideLights);
+            w.Write(data.DoorsStatus);
+            w.Write(data.DoorAnim);
+            w.Write(data.StationSide);
+            w.Write(data.LastAxisDistance);
+            w.Write(data.PointsPassedCur);
+
+            int ppCount = data.PointsPassed != null ? data.PointsPassed.Length : 0;
+            w.Write((ushort)ppCount);
+            for (int i = 0; i < ppCount; i++)
+            {
+                w.Write(data.PointsPassed[i]);
+                w.Write(data.PointsPassedIncrement != null && i < data.PointsPassedIncrement.Length ? data.PointsPassedIncrement[i] : 1);
+            }
+
+            int wCount = data.WagonReversedInt != null ? data.WagonReversedInt.Length : 0;
+            if (wCount > MaxWagons) wCount = MaxWagons;
+            w.Write((ushort)wCount);
+            for (int i = 0; i < wCount; i++)
+            {
+                w.Write(data.WagonReversedInt[i]);
+                w.Write(data.FirstAxisDistance != null && i < data.FirstAxisDistance.Length ? data.FirstAxisDistance[i] : 0f);
+                w.Write(data.SecondAxisDistance != null && i < data.SecondAxisDistance.Length ? data.SecondAxisDistance[i] : 0f);
+                w.Write(data.WagonDoorAnims != null && i < data.WagonDoorAnims.Length ? data.WagonDoorAnims[i] : 0f);
+                w.Write(data.WagonDoorSides != null && i < data.WagonDoorSides.Length ? data.WagonDoorSides[i] : 0);
+            }
+        }
+
+        private static TrainTransferData ReadTransferBody(BinaryReader r)
+        {
+            TrainTransferData d = new TrainTransferData();
+            d.TargetPlayerId = r.ReadInt32();
+            d.SourceOwnerId = r.ReadInt32();
+            d.SourceSlot = r.ReadByte();
+            d.SourceName = r.ReadString();
+            d.TextureVersion = r.ReadInt32();
+            d.BornWagonCount = r.ReadInt32();
+            d.Cur = r.ReadInt32();
+            d.Increment = r.ReadInt32();
+            d.Pos = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            d.PosForReverse = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            d.Reversed = r.ReadBoolean();
+            d.Headlights = r.ReadBoolean();
+            d.InsideLights = r.ReadBoolean();
+            d.DoorsStatus = r.ReadBoolean();
+            d.DoorAnim = r.ReadSingle();
+            d.StationSide = r.ReadInt32();
+            d.LastAxisDistance = r.ReadSingle();
+            d.PointsPassedCur = r.ReadInt32();
+
+            int ppCount = r.ReadUInt16();
+            if (ppCount > 4096) throw new InvalidDataException("pointsPassed count " + ppCount);
+            d.PointsPassed = new int[ppCount];
+            d.PointsPassedIncrement = new int[ppCount];
+            for (int i = 0; i < ppCount; i++)
+            {
+                d.PointsPassed[i] = r.ReadInt32();
+                d.PointsPassedIncrement[i] = r.ReadInt32();
+            }
+
+            int wCount = r.ReadUInt16();
+            if (wCount > MaxWagons) throw new InvalidDataException("transfer wagon count " + wCount);
+            d.WagonReversedInt = new int[wCount];
+            d.FirstAxisDistance = new float[wCount];
+            d.SecondAxisDistance = new float[wCount];
+            d.WagonDoorAnims = new float[wCount];
+            d.WagonDoorSides = new int[wCount];
+            for (int i = 0; i < wCount; i++)
+            {
+                d.WagonReversedInt[i] = r.ReadInt32();
+                d.FirstAxisDistance[i] = r.ReadSingle();
+                d.SecondAxisDistance[i] = r.ReadSingle();
+                d.WagonDoorAnims[i] = r.ReadSingle();
+                d.WagonDoorSides[i] = r.ReadInt32();
+            }
+            return d;
+        }
+
+        public static byte[] AiSpawn(AiSpawnData data)
+        {
+            return Build(MsgAiSpawn, w =>
+            {
+                w.Write(data.AiName ?? "");
+                w.Write(data.StationType);
+                w.Write(data.IsElectric);
+                w.Write(data.DoorOpenType);
+                w.Write(data.SvistokSound ?? "");
+                w.Write(data.TifonSound ?? "");
+                WriteSnapshotBody(w, data.VisualSnapshot ?? new PlayerSnapshot());
+            });
+        }
+
+        public static AiSpawnData ParseAiSpawn(BinaryReader r)
+        {
+            return new AiSpawnData
+            {
+                AiName = r.ReadString(),
+                StationType = r.ReadInt32(),
+                IsElectric = r.ReadBoolean(),
+                DoorOpenType = r.ReadByte(),
+                SvistokSound = r.ReadString(),
+                TifonSound = r.ReadString(),
+                VisualSnapshot = ReadSnapshotBody(r)
+            };
+        }
+
+        public static byte[] CreateAi(int stationType, TrainTransferData data)
+        {
+            return Build(MsgCreateAi, w =>
+            {
+                w.Write(stationType);
+                WriteTransferBody(w, data);
+            });
+        }
+
+        public static TrainTransferData ParseCreateAi(BinaryReader r, out int stationType)
+        {
+            stationType = r.ReadInt32();
+            return ReadTransferBody(r);
+        }
+
+        public static byte[] Horn(HornEventData data)
+        {
+            return Build(MsgHorn, w =>
+            {
+                w.Write(data.PlayerId);
+                w.Write(data.TrainSlot);
+                w.Write(data.HornType);
+                w.Write(data.Volume);
+                w.Write(data.SoundName ?? "");
+                w.Write(data.AiName ?? "");
+                w.Write(data.Position.x);
+                w.Write(data.Position.y);
+                w.Write(data.Position.z);
+            });
+        }
+
+        public static HornEventData ParseHorn(BinaryReader r)
+        {
+            return new HornEventData
+            {
+                PlayerId = r.ReadInt32(),
+                TrainSlot = r.ReadByte(),
+                HornType = r.ReadByte(),
+                Volume = r.ReadSingle(),
+                SoundName = r.ReadString(),
+                AiName = r.ReadString(),
+                Position = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle())
+            };
         }
 
         public static string SafeName(string name)

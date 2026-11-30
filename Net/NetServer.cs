@@ -34,7 +34,7 @@ namespace ElectricTrainsLan.Net
 
         public TcpClient Tcp;
         public NetworkStream Stream;
-        public BlockingCollection<byte[]> SendQueue = new BlockingCollection<byte[]>();
+        internal readonly FrameSendQueue SendQueue = new FrameSendQueue();
         public Thread ReaderThread;
         public Thread WriterThread;
         public volatile bool Alive = true;
@@ -43,8 +43,14 @@ namespace ElectricTrainsLan.Net
         public void Close()
         {
             Alive = false;
+            SendQueue.Complete(false);
             try { if (Tcp != null) Tcp.Close(); } catch { }
-            try { SendQueue.CompleteAdding(); } catch { }
+        }
+
+        public void CloseAfterFlush()
+        {
+            Alive = false;
+            SendQueue.Complete(true);
         }
     }
 
@@ -150,14 +156,15 @@ namespace ElectricTrainsLan.Net
         {
             ClientConnection c;
             if (!clients.TryGetValue(id, out c) || c == null || !c.Alive) return;
-            try
-            {
-                c.SendQueue.Add(Protocol.Frame(message));
-            }
-            catch
-            {
-                // Queue completed / connection closed.
-            }
+            c.SendQueue.Enqueue(Protocol.Frame(message));
+        }
+
+        public void SendFrame(int id, byte[] frame)
+        {
+            if (frame == null) return;
+            ClientConnection c;
+            if (!clients.TryGetValue(id, out c) || c == null || !c.Alive) return;
+            c.SendQueue.Enqueue(frame);
         }
 
         public void Broadcast(byte[] message, int exceptId = -1)
@@ -166,13 +173,7 @@ namespace ElectricTrainsLan.Net
             foreach (ClientConnection c in clients.Values)
             {
                 if (c == null || !c.Alive || c.Id == exceptId) continue;
-                try
-                {
-                    c.SendQueue.Add(frame);
-                }
-                catch
-                {
-                }
+                c.SendQueue.Enqueue(frame);
             }
         }
 
@@ -181,12 +182,13 @@ namespace ElectricTrainsLan.Net
             return events.TryDequeue(out ev);
         }
 
-        public void Disconnect(int id)
+        public void Disconnect(int id, bool flushPending = false)
         {
             ClientConnection c;
             if (clients.TryGetValue(id, out c) && c != null)
             {
-                c.Close();
+                if (flushPending) c.CloseAfterFlush();
+                else c.Close();
             }
         }
 
@@ -210,10 +212,7 @@ namespace ElectricTrainsLan.Net
 
                 try
                 {
-                    tcp.NoDelay = true;
-                    tcp.SendTimeout = 15000;
-                    tcp.ReceiveTimeout = 0;
-                    try { tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
+                    NetSocketUtils.ConfigureSocket(tcp);
 
                     int id = Interlocked.Increment(ref nextPlayerId) - 1;
                     ClientConnection conn = new ClientConnection();
@@ -283,12 +282,19 @@ namespace ElectricTrainsLan.Net
 
         private void WriteLoop(ClientConnection conn)
         {
+            List<byte[]> batch = new List<byte[]>(16);
             try
             {
-                foreach (byte[] frame in conn.SendQueue.GetConsumingEnumerable())
+                bool closeAfter;
+                while (conn.SendQueue.DrainBatch(batch, out closeAfter))
                 {
-                    conn.Stream.Write(frame, 0, frame.Length);
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        byte[] frame = batch[i];
+                        conn.Stream.Write(frame, 0, frame.Length);
+                    }
                     conn.Stream.Flush();
+                    if (closeAfter) break;
                 }
             }
             catch (Exception ex)
@@ -303,6 +309,8 @@ namespace ElectricTrainsLan.Net
 
         private void RaiseDisconnected(ClientConnection conn)
         {
+            ClientConnection removed;
+            clients.TryRemove(conn.Id, out removed);
             if (Interlocked.Exchange(ref conn.DisconnectRaised, 1) != 0) return;
             events.Enqueue(new ServerEvent
             {

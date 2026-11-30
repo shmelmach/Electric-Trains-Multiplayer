@@ -30,8 +30,9 @@ namespace ElectricTrainsLan.Net
         private Thread writerThread;
         private volatile bool running;
         private volatile bool userStopped;
+        private int disconnectRaised;
 
-        private readonly BlockingCollection<byte[]> sendQueue = new BlockingCollection<byte[]>();
+        private readonly FrameSendQueue sendQueue = new FrameSendQueue();
         private readonly ConcurrentQueue<ClientEvent> events = new ConcurrentQueue<ClientEvent>();
 
         public Action<string> Logger;
@@ -68,10 +69,11 @@ namespace ElectricTrainsLan.Net
                 }
 
                 stream = tcp.GetStream();
-                try { tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
+                NetSocketUtils.ConfigureSocket(tcp);
 
                 running = true;
                 userStopped = false;
+                disconnectRaised = 0;
 
                 readerThread = new Thread(ReadLoop);
                 readerThread.IsBackground = true;
@@ -99,13 +101,7 @@ namespace ElectricTrainsLan.Net
         public void Send(byte[] message)
         {
             if (!running) return;
-            try
-            {
-                sendQueue.Add(Protocol.Frame(message));
-            }
-            catch
-            {
-            }
+            sendQueue.Enqueue(Protocol.Frame(message));
         }
 
         public bool TryDequeue(out ClientEvent ev)
@@ -118,8 +114,8 @@ namespace ElectricTrainsLan.Net
             userStopped = true;
             if (!running && tcp == null) return;
             running = false;
+            sendQueue.Complete(false);
             try { if (tcp != null) tcp.Close(); } catch { }
-            try { sendQueue.CompleteAdding(); } catch { }
             try { if (readerThread != null) readerThread.Join(300); } catch { }
             try { if (writerThread != null) writerThread.Join(300); } catch { }
             readerThread = null;
@@ -160,32 +156,54 @@ namespace ElectricTrainsLan.Net
 
             bool wasRunning = running;
             running = false;
+            sendQueue.Complete(false);
             try { if (tcp != null) tcp.Close(); } catch { }
 
             if (wasRunning && !userStopped)
             {
-                events.Enqueue(new ClientEvent
-                {
-                    Type = ClientEventType.Disconnected,
-                    Error = "Соединение с хостом потеряно"
-                });
+                RaiseDisconnected();
             }
         }
 
         private void WriteLoop()
         {
+            System.Collections.Generic.List<byte[]> batch = new System.Collections.Generic.List<byte[]>(16);
             try
             {
-                foreach (byte[] frame in sendQueue.GetConsumingEnumerable())
+                bool closeAfter;
+                while (running && sendQueue.DrainBatch(batch, out closeAfter))
                 {
-                    stream.Write(frame, 0, frame.Length);
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        byte[] frame = batch[i];
+                        stream.Write(frame, 0, frame.Length);
+                    }
                     stream.Flush();
+                    if (closeAfter) break;
                 }
             }
             catch (Exception ex)
             {
                 if (running) Log("Write error: " + ex.Message);
+                bool wasRunning = running;
+                running = false;
+                sendQueue.Complete(false);
+                try { if (tcp != null) tcp.Close(); } catch { }
+                if (wasRunning && !userStopped)
+                {
+                    RaiseDisconnected();
+                }
             }
+        }
+
+        private void RaiseDisconnected()
+        {
+            if (Interlocked.Exchange(ref disconnectRaised, 1) != 0) return;
+            events.Enqueue(new ClientEvent
+            {
+                Type = ClientEventType.Disconnected,
+                Error = "Соединение с хостом потеряно"
+            });
         }
 
         private void Log(string message)

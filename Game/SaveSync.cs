@@ -21,6 +21,13 @@ namespace ElectricTrainsLan.Game
 
         public static byte[] Build(out string level, out string error)
         {
+            string json = BuildJson(out level, out error);
+            if (json == null) return null;
+            return Compress(json);
+        }
+
+        public static string BuildJson(out string level, out string error)
+        {
             level = null;
             error = null;
 
@@ -82,8 +89,17 @@ namespace ElectricTrainsLan.Game
                 }
 
                 level = data.level;
-                string json = JsonConvert.SerializeObject(data, Formatting.None);
-                return Compress(json);
+                JsonSerializerSettings settings = new JsonSerializerSettings
+                {
+                    Formatting = Formatting.None,
+                    ReferenceLoopHandling = ReferenceLoopHandling.Ignore,
+                    Converters =
+                    {
+                        new QuaternionConverter(),
+                        new Vector3Converter()
+                    }
+                };
+                return JsonConvert.SerializeObject(data, settings);
             }
             catch (Exception ex)
             {
@@ -91,6 +107,11 @@ namespace ElectricTrainsLan.Game
                 Debug.LogError("[ET-LAN] Build save failed: " + ex);
                 return null;
             }
+        }
+
+        public static byte[] CompressJson(string json)
+        {
+            return Compress(json);
         }
 
         public static bool Apply(byte[] gzipJson, out string level, out string error)

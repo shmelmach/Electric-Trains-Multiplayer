@@ -22,6 +22,7 @@ namespace ElectricTrainsLan.Game
         private bool hasClockOffset;
         private float clockOffset;
         private float lastSenderTime;
+        private int largeDriftCount;
 
         public int Count
         {
@@ -48,14 +49,31 @@ namespace ElectricTrainsLan.Game
             lastSenderTime = senderTime;
 
             float rawOffset = localNow - senderTime;
-            if (!hasClockOffset || Mathf.Abs((senderTime + clockOffset) - localNow) > 0.25f)
+            if (!hasClockOffset)
             {
                 clockOffset = rawOffset;
                 hasClockOffset = true;
+                largeDriftCount = 0;
             }
             else
             {
-                clockOffset = Mathf.Lerp(clockOffset, rawOffset, 0.05f);
+                float error = localNow - (senderTime + clockOffset);
+                if (Mathf.Abs(error) > 2.0f)
+                {
+                    largeDriftCount++;
+                    if (largeDriftCount >= 5)
+                    {
+                        clockOffset = rawOffset;
+                        largeDriftCount = 0;
+                    }
+                }
+                else
+                {
+                    largeDriftCount = 0;
+                    // Asymmetric filter: track min-latency downward faster than jitter upward spikes.
+                    float rate = error < 0f ? 0.15f : 0.015f;
+                    clockOffset = Mathf.Lerp(clockOffset, rawOffset, rate);
+                }
             }
 
             float time = senderTime + clockOffset;
@@ -77,6 +95,7 @@ namespace ElectricTrainsLan.Game
             hasClockOffset = false;
             clockOffset = 0f;
             lastSenderTime = 0f;
+            largeDriftCount = 0;
         }
 
         public bool Sample(float renderTime, out T from, out T to, out float t)

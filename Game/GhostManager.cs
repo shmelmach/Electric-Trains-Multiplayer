@@ -19,6 +19,28 @@ namespace ElectricTrainsLan.Game
 
         private GUIStyle nameStyle;
         private GUIStyle shadowStyle;
+        private static readonly MaterialPropertyBlock SharedPropBlock = new MaterialPropertyBlock();
+
+        public bool TryGetGhost(int playerId, byte slot, out GhostTrain ghost)
+        {
+            return ghosts.TryGetValue(playerId * 1000 + slot, out ghost) && ghost != null && ghost.IsAlive;
+        }
+
+        public bool HasAnyPlayerNear(Vector3 pos, float maxSqrDist)
+        {
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost == null || !ghost.IsAlive || ghost.TrainSlot != 0) continue;
+                Vector3 headPos;
+                Quaternion headRot;
+                if (ghost.TryGetHeadTransform(out headPos, out headRot) &&
+                    (headPos - pos).sqrMagnitude <= maxSqrDist)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         public MainTrain Template
         {
@@ -146,6 +168,7 @@ namespace ElectricTrainsLan.Game
             mapMarkers.Clear();
             cachedMainMarker = null;
             cachedMinimapCamera = null;
+            GhostTrain.ClearStaticCaches();
         }
 
         public void Update()
@@ -193,10 +216,8 @@ namespace ElectricTrainsLan.Game
                 GameObject marker = GetOrCreateMapMarker(ghost.PlayerId, cachedMainMarker);
                 if (marker == null) continue;
 
-                Vector3 refPos = cachedMainMarker.transform.position;
-                marker.transform.position = new Vector3(headPos.x, refPos.y + 0.5f, headPos.z);
-                Vector3 euler = cachedMainMarker.transform.eulerAngles;
-                marker.transform.rotation = Quaternion.Euler(euler.x, headRot.eulerAngles.y, euler.z);
+                marker.transform.position = new Vector3(headPos.x, headPos.y + 40.5f, headPos.z);
+                marker.transform.rotation = headRot;
                 marker.transform.localScale = cachedMainMarker.transform.localScale;
                 if (!marker.activeSelf) marker.SetActive(true);
             }
@@ -220,6 +241,15 @@ namespace ElectricTrainsLan.Game
 
             marker = Object.Instantiate(mainMarker, mainMarker.transform.parent);
             marker.name = "LAN_MapMarker_" + playerId;
+            MainTrainMinimap[] autoTrackers = marker.GetComponentsInChildren<MainTrainMinimap>(true);
+            for (int i = 0; i < autoTrackers.Length; i++)
+            {
+                if (autoTrackers[i] != null)
+                {
+                    autoTrackers[i].enabled = false;
+                    Object.Destroy(autoTrackers[i]);
+                }
+            }
             TintMapMarker(marker, new Color(0.15f, 0.9f, 1f, 1f));
             mapMarkers[playerId] = marker;
             return marker;
@@ -228,15 +258,14 @@ namespace ElectricTrainsLan.Game
         private static void TintMapMarker(GameObject marker, Color color)
         {
             Renderer[] renderers = marker.GetComponentsInChildren<Renderer>(true);
-            MaterialPropertyBlock block = new MaterialPropertyBlock();
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer r = renderers[i];
                 if (r == null) continue;
-                block.Clear();
-                r.GetPropertyBlock(block);
-                block.SetColor("_Color", color);
-                r.SetPropertyBlock(block);
+                SharedPropBlock.Clear();
+                r.GetPropertyBlock(SharedPropBlock);
+                SharedPropBlock.SetColor("_Color", color);
+                r.SetPropertyBlock(SharedPropBlock);
                 if (r.material != null) r.material.color = color;
             }
 
@@ -267,12 +296,16 @@ namespace ElectricTrainsLan.Game
             Camera camera = null;
             if (mapOpen)
             {
-                if (cachedMinimapCamera == null)
+                camera = ctrl.Minimapcamera;
+                if (camera == null)
                 {
-                    GameObject camObj = GameObject.Find("Camera_minimap");
-                    if (camObj != null) cachedMinimapCamera = camObj.GetComponent<Camera>();
+                    if (cachedMinimapCamera == null)
+                    {
+                        GameObject camObj = GameObject.Find("Camera_minimap");
+                        if (camObj != null) cachedMinimapCamera = camObj.GetComponent<Camera>();
+                    }
+                    camera = cachedMinimapCamera;
                 }
-                camera = cachedMinimapCamera;
                 if (camera == null || camera.targetTexture != null) return;
             }
             else
