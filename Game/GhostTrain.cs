@@ -71,7 +71,49 @@ namespace ElectricTrainsLan.Game
         public float CurrentSpeed { get; private set; }
         public bool Collided { get; private set; }
         public bool Switchable { get; private set; }
+        public string CurrentTrainName { get { return currentTrainName; } }
         public Transform HeadTransform { get { return wagons.Count > 0 ? wagons[0].Container : null; } }
+
+        public void DisarmIfNear(MainTrain local)
+        {
+            if (!collidersArmed || local == null || local.wagon == null || local.Real_wagon_count <= 0) return;
+
+            int localCount = Mathf.Min(local.Real_wagon_count, local.wagon.Length);
+            const float minSqDist = 25f * 25f;
+            bool tooClose = false;
+            for (int i = 0; i < wagons.Count && !tooClose; i++)
+            {
+                if (wagons[i].Container == null) continue;
+                Vector3 gPos = wagons[i].Container.position;
+                for (int j = 0; j < localCount; j++)
+                {
+                    Rigidbody lw = local.wagon[j];
+                    if (lw == null) continue;
+                    if ((lw.transform.position - gPos).sqrMagnitude < minSqDist)
+                    {
+                        tooClose = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!tooClose) return;
+
+            collidersArmed = false;
+            for (int i = 0; i < wagons.Count; i++)
+            {
+                if (wagons[i].Container != null)
+                {
+                    wagons[i].Container.gameObject.layer = 2;
+                }
+                Collider[] cols = wagons[i].Colliders;
+                if (cols == null) continue;
+                for (int j = 0; j < cols.Length; j++)
+                {
+                    if (cols[j] != null) cols[j].enabled = false;
+                }
+            }
+        }
 
         public Vector3 GetWagonVelocity(int index)
         {
@@ -634,6 +676,7 @@ namespace ElectricTrainsLan.Game
             ParseWagonDescriptor(descriptor, out rbName, out childName, out meshName, out texName, out texVersion, out wagonSource);
 
             string effectiveTrain = !string.IsNullOrEmpty(wagonSource) ? wagonSource : trainName;
+            if (IsRuntimePoolOrGenericTrainName(effectiveTrain)) effectiveTrain = "";
 
             Rigidbody sourceRb = null;
             Transform sourceVisual = null;
@@ -664,6 +707,12 @@ namespace ElectricTrainsLan.Game
                         fromPrefab = true;
                     }
                 }
+            }
+
+            // 2b. Secondary texture-only scene lookup when mesh/prefab resolution failed, before falling back to local player's train.
+            if (sourceVisual == null && !string.IsNullOrEmpty(texName))
+            {
+                sceneScore = FindInSceneByTexture(texName, texVersion, out sourceRb, out sourceVisual);
             }
 
             // 3. Fallback to the local player's train template.
@@ -772,7 +821,7 @@ namespace ElectricTrainsLan.Game
             wagon.Colliders = colliders;
             wagon.VisualName = descriptor;
 
-            // Keep and size minimap_cube for ALL ghosts (both active players TrainSlot==0 and parked/AI trains)
+            // Keep and size minimap_cube for ALL ghosts (both active players TrainSlot==0 and parked/AI/added wagons)
             Transform minimapCube = container.transform.Find("minimap_cube(Clone)");
             if (minimapCube == null)
             {
@@ -784,6 +833,15 @@ namespace ElectricTrainsLan.Game
                         minimapCube = ch;
                         break;
                     }
+                }
+            }
+            if (minimapCube == null)
+            {
+                GameObject cubePrefab = Resources.Load<GameObject>("minimap_cube");
+                if (cubePrefab != null)
+                {
+                    GameObject cubeGo = UnityEngine.Object.Instantiate(cubePrefab, container.transform, false);
+                    minimapCube = cubeGo.transform;
                 }
             }
             if (minimapCube != null)
@@ -1074,6 +1132,22 @@ namespace ElectricTrainsLan.Game
                         return;
                     }
                 }
+
+                // Also never arm solid colliders while overlapping any local wagon/train (prevents duplicate/added wagon derailments).
+                Collider[] overlaps = Physics.OverlapBox(
+                    gPos + Vector3.up * 1.8f,
+                    new Vector3(2.2f, 2.2f, 11f),
+                    wagons[i].Container.rotation);
+                for (int k = 0; k < overlaps.Length; k++)
+                {
+                    Collider ov = overlaps[k];
+                    if (ov == null || ov.isTrigger) continue;
+                    if (root != null && ov.transform.IsChildOf(root.transform)) continue;
+                    if (ov.CompareTag("wagon") || ov.GetComponent<TrainCollisionMain>() != null)
+                    {
+                        return;
+                    }
+                }
             }
 
             collidersArmed = true;
@@ -1174,6 +1248,36 @@ namespace ElectricTrainsLan.Game
                     sourceRb = cand.Rb;
                     sourceVisual = cand.Child;
                     if (bestScore >= 160) break;
+                }
+            }
+            return bestScore;
+        }
+
+        private static int FindInSceneByTexture(
+            string texName,
+            int texVersion,
+            out Rigidbody sourceRb,
+            out Transform sourceVisual)
+        {
+            sourceRb = null;
+            sourceVisual = null;
+            if (string.IsNullOrEmpty(texName)) return 0;
+
+            int bestScore = 0;
+            EnsureSceneCache();
+            for (int i = 0; i < SceneCache.Count; i++)
+            {
+                SceneWagonCandidate cand = SceneCache[i];
+                if (cand.TcObj == null || cand.Child == null) continue;
+                if (!string.Equals(cand.TexName, texName, StringComparison.Ordinal)) continue;
+
+                int score = cand.TexVersion == texVersion ? 60 : 20;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    sourceRb = cand.Rb;
+                    sourceVisual = cand.Child;
+                    if (bestScore >= 60) break;
                 }
             }
             return bestScore;
@@ -1625,6 +1729,17 @@ namespace ElectricTrainsLan.Game
                 }
             }
             return bestTex;
+        }
+
+        public static bool IsRuntimePoolOrGenericTrainName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return true;
+            string clean = CleanVisualName(name);
+            if (string.IsNullOrEmpty(clean)) return true;
+            if (string.Equals(clean, "train", StringComparison.OrdinalIgnoreCase)) return true;
+            return clean.StartsWith("Maintrain_pool", StringComparison.OrdinalIgnoreCase) ||
+                   clean.StartsWith("Freetrain_pool", StringComparison.OrdinalIgnoreCase) ||
+                   clean.StartsWith("LAN_Ghost_", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsGenericWagonName(string name)

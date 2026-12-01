@@ -91,17 +91,26 @@ namespace ElectricTrainsLan.Game
 
             if (snapshot.TrainSlot == 0 && snapshot.Wagons.Length > 0)
             {
-                RemoveOverlappingSpawnedGhost(snapshot.PlayerId, snapshot.Wagons[0].Position);
+                RemoveOverlappingParkedGhost(snapshot.PlayerId, snapshot.Wagons[0].Position, snapshot.TrainName, snapshot.Wagons.Length);
             }
         }
 
-        private void RemoveOverlappingSpawnedGhost(int playerId, Vector3 headPos)
+        private void RemoveOverlappingParkedGhost(int playerId, Vector3 headPos, string trainName, int wagonCount)
         {
             List<int> toRemove = null;
             foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
             {
                 GhostTrain g = kv.Value;
-                if (g == null || g.PlayerId != playerId || g.TrainSlot < 16) continue;
+                if (g == null || g.PlayerId != playerId) continue;
+                // Only clean up parked MainTrain slots (1..15) after a switch before RemoveSlot arrives.
+                // Never auto-delete TrainSlot >= 16 (spawned/regular wagons, uncoupled FreeTrains, depot trains).
+                if (g.TrainSlot < 1 || g.TrainSlot > 15) continue;
+                if (g.WagonCount != wagonCount) continue;
+                if (!string.IsNullOrEmpty(trainName) && !string.IsNullOrEmpty(g.CurrentTrainName) &&
+                    !string.Equals(g.CurrentTrainName, trainName, System.StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 Vector3 gPos;
                 Quaternion gRot;
                 if (g.TryGetHeadTransform(out gPos, out gRot) && (gPos - headPos).sqrMagnitude < 4f)
@@ -117,6 +126,15 @@ namespace ElectricTrainsLan.Game
                 {
                     ghosts.Remove(toRemove[i]);
                 }
+            }
+        }
+
+        public void DisarmCollidersNear(MainTrain local)
+        {
+            if (local == null) return;
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost != null) ghost.DisarmIfNear(local);
             }
         }
 

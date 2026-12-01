@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 5;
+        public const byte Version = 6;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -38,6 +38,7 @@ namespace ElectricTrainsLan.Net
         public const byte MsgAiSpawn = 21;
         public const byte MsgCreateAi = 22;
         public const byte MsgHorn = 23;
+        public const byte MsgRecoverTrain = 24;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
@@ -615,6 +616,70 @@ namespace ElectricTrainsLan.Net
                 AiName = r.ReadString(),
                 Position = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle())
             };
+        }
+
+        public static byte[] RecoverTrain(
+            int targetPlayerId,
+            byte targetSlot,
+            int cur,
+            int increment,
+            UnityEngine.Vector3 pos,
+            UnityEngine.Vector3 posForReverse,
+            int pointsPassedCur,
+            int[] pointsPassed,
+            int[] pointsPassedInc)
+        {
+            return Build(MsgRecoverTrain, w =>
+            {
+                w.Write(targetPlayerId);
+                w.Write(targetSlot);
+                w.Write(cur);
+                w.Write(increment);
+                w.Write(pos.x);
+                w.Write(pos.y);
+                w.Write(pos.z);
+                w.Write(posForReverse.x);
+                w.Write(posForReverse.y);
+                w.Write(posForReverse.z);
+                w.Write(pointsPassedCur);
+                int ppLen = pointsPassed != null ? pointsPassed.Length : 0;
+                w.Write((ushort)ppLen);
+                for (int i = 0; i < ppLen; i++)
+                {
+                    w.Write(pointsPassed[i]);
+                    w.Write(pointsPassedInc != null && i < pointsPassedInc.Length ? pointsPassedInc[i] : 1);
+                }
+            });
+        }
+
+        public static void ParseRecoverTrain(
+            BinaryReader r,
+            out int targetPlayerId,
+            out byte targetSlot,
+            out int cur,
+            out int increment,
+            out UnityEngine.Vector3 pos,
+            out UnityEngine.Vector3 posForReverse,
+            out int pointsPassedCur,
+            out int[] pointsPassed,
+            out int[] pointsPassedInc)
+        {
+            targetPlayerId = r.ReadInt32();
+            targetSlot = r.ReadByte();
+            cur = r.ReadInt32();
+            increment = r.ReadInt32();
+            pos = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            posForReverse = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            pointsPassedCur = r.ReadInt32();
+            int ppLen = r.ReadUInt16();
+            if (ppLen > 4096) throw new InvalidDataException("pointsPassed len " + ppLen);
+            pointsPassed = new int[ppLen];
+            pointsPassedInc = new int[ppLen];
+            for (int i = 0; i < ppLen; i++)
+            {
+                pointsPassed[i] = r.ReadInt32();
+                pointsPassedInc[i] = r.ReadInt32();
+            }
         }
 
         public static string SafeName(string name)

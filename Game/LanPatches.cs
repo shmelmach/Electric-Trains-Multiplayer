@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
@@ -27,6 +28,147 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(controls), "horned");
         private static readonly FieldInfo HornLastTimeField =
             AccessTools.Field(typeof(controls), "horn_last_time");
+        private static readonly FieldInfo MtPointsField =
+            AccessTools.Field(typeof(MainTrain), "points");
+        private static readonly FieldInfo MtPointsBlockField =
+            AccessTools.Field(typeof(MainTrain), "points_block");
+        private static readonly FieldInfo MtSemaphoreField =
+            AccessTools.Field(typeof(MainTrain), "semaphore");
+        private static readonly FieldInfo MtStationSideField =
+            AccessTools.Field(typeof(MainTrain), "station_side");
+        private static readonly FieldInfo MtStationBorderField =
+            AccessTools.Field(typeof(MainTrain), "station_border");
+        private static readonly FieldInfo MtStationNumberField =
+            AccessTools.Field(typeof(MainTrain), "station_number");
+        private static readonly FieldInfo MtStationPathNumberField =
+            AccessTools.Field(typeof(MainTrain), "station_path_number");
+        private static readonly FieldInfo MtStationTypeField =
+            AccessTools.Field(typeof(MainTrain), "station_type");
+        private static readonly FieldInfo MtSpeedLimitField =
+            AccessTools.Field(typeof(MainTrain), "speed_limit_in_block");
+        private static readonly FieldInfo MtPathAnalizerField =
+            AccessTools.Field(typeof(MainTrain), "pathanalizer");
+        private static readonly FieldInfo MtFirstAxisField =
+            AccessTools.Field(typeof(MainTrain), "first_axis");
+        private static readonly MethodInfo MtFirstAxisPosMethod =
+            AccessTools.Method(typeof(MainTrain), "first_axis_pos");
+        private static readonly FieldInfo CtrlRepairModeField =
+            AccessTools.Field(typeof(controls), "repair_mode");
+        private static readonly HashSet<MainTrain> ActivatedBeforeStart = new HashSet<MainTrain>();
+
+        internal static void ClearSwitchTracking()
+        {
+            ActivatedBeforeStart.Clear();
+        }
+
+        internal static void EnsureMainTrainRuntimeRefs(MainTrain mt)
+        {
+            if (mt == null) return;
+            PathAnalizer pa = PathAnalizer.PA;
+            if (pa != null)
+            {
+                if (MtPathAnalizerField != null && MtPathAnalizerField.GetValue(mt) == null) MtPathAnalizerField.SetValue(mt, pa);
+                if (MtPointsField != null && MtPointsField.GetValue(mt) == null) MtPointsField.SetValue(mt, pa.points);
+                if (MtPointsBlockField != null && MtPointsBlockField.GetValue(mt) == null) MtPointsBlockField.SetValue(mt, pa.points_block);
+                if (MtSemaphoreField != null && MtSemaphoreField.GetValue(mt) == null) MtSemaphoreField.SetValue(mt, pa.semaphore);
+                if (MtStationSideField != null && MtStationSideField.GetValue(mt) == null) MtStationSideField.SetValue(mt, pa.station_side);
+                if (MtStationBorderField != null && MtStationBorderField.GetValue(mt) == null) MtStationBorderField.SetValue(mt, pa.station_border);
+                if (MtStationNumberField != null && MtStationNumberField.GetValue(mt) == null) MtStationNumberField.SetValue(mt, pa.station_number);
+                if (MtStationPathNumberField != null && MtStationPathNumberField.GetValue(mt) == null) MtStationPathNumberField.SetValue(mt, pa.station_path_number);
+                if (MtStationTypeField != null && MtStationTypeField.GetValue(mt) == null) MtStationTypeField.SetValue(mt, pa.station_type);
+                if (MtSpeedLimitField != null && MtSpeedLimitField.GetValue(mt) == null) MtSpeedLimitField.SetValue(mt, pa.speed_limit_in_block);
+            }
+            if (mt.ctrl == null && controls.CTRL != null) mt.ctrl = controls.CTRL;
+            if (MtFirstAxisField != null && MtFirstAxisPosMethod != null && MtFirstAxisField.GetValue(mt) == null)
+            {
+                try
+                {
+                    MtFirstAxisField.SetValue(mt, System.Delegate.CreateDelegate(MtFirstAxisField.FieldType, mt, MtFirstAxisPosMethod));
+                }
+                catch { }
+            }
+            if (mt.max_speed > 0f && mt.max_speed_invert <= 0f) mt.max_speed_invert = 1f / mt.max_speed;
+            if (mt.brake_force <= 0f && mt.brake_force_start > 0f) mt.brake_force = mt.brake_force_start;
+            if (mt.engine_force_cur <= 0f && mt.engine_force > 0f) mt.engine_force_cur = mt.engine_force;
+            if (!mt.is_electric && mt.fuel <= 0f)
+            {
+                mt.fuel = mt.fuel_set_at_start > -1f ? mt.fuel_set_at_start : (mt.fuel_start > 0f ? mt.fuel_start : 300f);
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(MainTrain), "MaintrainToFreetrain")]
+        private static void MaintrainToFreetrainPrefix(MainTrain __instance, bool to_freetrainMirror)
+        {
+            if (__instance == null) return;
+            bool activating = !to_freetrainMirror || !__instance.enabled;
+            if (!activating) return;
+
+            bool unstarted = MtSpeedLimitField != null && MtSpeedLimitField.GetValue(__instance) == null;
+            if (unstarted)
+            {
+                ActivatedBeforeStart.Add(__instance);
+            }
+            EnsureMainTrainRuntimeRefs(__instance);
+            if (!__instance.train_collided)
+            {
+                __instance.crash_brake_force = 0f;
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(MainTrain), "Start")]
+        private static bool MainTrainStartPrefix(MainTrain __instance)
+        {
+            if (__instance == null) return true;
+            if (ActivatedBeforeStart.Remove(__instance))
+            {
+                EnsureMainTrainRuntimeRefs(__instance);
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(MainTrain), "SetParamsAtSwitch")]
+        private static bool MainTrainSetParamsAtSwitchPrefix(MainTrain __instance)
+        {
+            if (__instance == null) return true;
+            EnsureMainTrainRuntimeRefs(__instance);
+            int[][] limits = MtSpeedLimitField != null ? (MtSpeedLimitField.GetValue(__instance) as int[][]) : null;
+            if (limits == null || __instance.block_point_to_check < 0 || __instance.block_point_to_check >= limits.Length ||
+                limits[__instance.block_point_to_check] == null || limits[__instance.block_point_to_check].Length == 0)
+            {
+                __instance.speed_limit_in_block_cur = -1;
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(MainTrain), "switch_train")]
+        private static void SwitchTrainPrefix(MainTrain __instance, out MainTrain __state)
+        {
+            __state = __instance;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(MainTrain), "switch_train")]
+        private static void SwitchTrainPostfix(MainTrain __state, bool __result)
+        {
+            if (!__result) return;
+            controls ctrl = controls.CTRL;
+            MainTrain newTrain = ctrl != null ? ctrl.train : null;
+            if (newTrain != null && newTrain != __state)
+            {
+                EnsureMainTrainRuntimeRefs(newTrain);
+            }
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected)
+            {
+                manager.NotifyLocalTrainSwitched(__state, newTrain);
+            }
+        }
 
         // ------------------------------------------------------------------ Unpause in LAN
 
@@ -100,6 +242,18 @@ namespace ElectricTrainsLan.Game
 
             GhostWagonRef ghostRef = hit.rigidbody.GetComponent<GhostWagonRef>();
             if (ghostRef == null) return true;
+
+            if (ghostRef.Owner != null && ghostRef.Owner.Collided &&
+                instance.train != null && !instance.train.train_collided && !instance.minimap_enabled &&
+                !instance.track_repair_in_progress && !instance.recovery_in_progress())
+            {
+                float repairMode = CtrlRepairModeField != null ? (float)CtrlRepairModeField.GetValue(instance) : 0f;
+                if (repairMode > 0.999f)
+                {
+                    manager.TryRecoverGhostWithCrane(ghostRef.PlayerId, ghostRef.TrainSlot);
+                    return false;
+                }
+            }
 
             if (allowSwitch && ghostRef.TrainSlot >= 1)
             {
@@ -274,9 +428,9 @@ namespace ElectricTrainsLan.Game
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(TrainCollisionMain), "OnCollisionEnter")]
-        private static void CollisionEnterPrefix(TrainCollisionMain __instance, Collision col, out bool __state)
+        private static bool CollisionEnterPrefix(TrainCollisionMain __instance, Collision col, out bool __state)
         {
-            HandleCollisionPre(__instance, col, out __state);
+            return HandleCollisionPre(__instance, col, out __state);
         }
 
         [HarmonyPostfix]
@@ -288,9 +442,9 @@ namespace ElectricTrainsLan.Game
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(TrainCollisionMain), "OnCollisionStay")]
-        private static void CollisionStayPrefix(TrainCollisionMain __instance, Collision col, out bool __state)
+        private static bool CollisionStayPrefix(TrainCollisionMain __instance, Collision col, out bool __state)
         {
-            HandleCollisionPre(__instance, col, out __state);
+            return HandleCollisionPre(__instance, col, out __state);
         }
 
         [HarmonyPostfix]
@@ -300,13 +454,13 @@ namespace ElectricTrainsLan.Game
             HandleCollisionPost(__instance, col, __state);
         }
 
-        private static void HandleCollisionPre(TrainCollisionMain tc, Collision col, out bool wasCollided)
+        private static bool HandleCollisionPre(TrainCollisionMain tc, Collision col, out bool wasCollided)
         {
             wasCollided = tc != null && tc.collided;
-            if (wasCollided || tc == null || col == null || col.gameObject == null) return;
+            if (wasCollided || tc == null || col == null || col.gameObject == null) return true;
 
             LanManager manager = LanManager.Instance;
-            if (manager == null || !manager.IsConnected) return;
+            if (manager == null || !manager.IsConnected) return true;
 
             GhostWagonRef ghostRef = col.gameObject.GetComponent<GhostWagonRef>();
             if (ghostRef != null && ghostRef.Owner != null)
@@ -317,8 +471,17 @@ namespace ElectricTrainsLan.Game
                 Vector3 normal = col.contactCount > 0 ? col.GetContact(0).normal : (tc.transform.position - col.transform.position).normalized;
                 float relApproach = Mathf.Abs(Vector3.Dot(ghostVel - localVel, normal));
 
+                float localSpeed = localVel.magnitude;
+                if (tc.collision_type == 0 && tc.mtcur != null) localSpeed = Mathf.Max(localSpeed, tc.mtcur.speed);
+                else if (tc.collision_type == 1 && tc.ftcur != null) localSpeed = Mathf.Max(localSpeed, tc.ftcur.speed);
+
                 if (tc.collision_type == 0 || tc.collision_type == 1)
                 {
+                    // Ignore low-speed / spawn overlap impulses against ghost BoxColliders so added wagons & switched trains don't derail.
+                    if (ghostRef.Owner.CurrentSpeed <= 4.5f && localSpeed <= 4.5f)
+                    {
+                        return false;
+                    }
                     if (ghostRef.Owner.CurrentSpeed > 4.5f && relApproach > 4.5f)
                     {
                         ForceDerailLocalWagon(tc, col);
@@ -332,7 +495,7 @@ namespace ElectricTrainsLan.Game
                         tc.ForceCollideDummy();
                     }
                 }
-                return;
+                return true;
             }
 
             if (manager.Mode == LanManager.LanMode.Client && (tc.collision_type == 0 || tc.collision_type == 1))
@@ -352,6 +515,7 @@ namespace ElectricTrainsLan.Game
                     }
                 }
             }
+            return true;
         }
 
         private static void HandleCollisionPost(TrainCollisionMain tc, Collision col, bool wasCollided)

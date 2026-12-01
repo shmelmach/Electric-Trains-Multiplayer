@@ -120,6 +120,10 @@ namespace ElectricTrainsLan
             typeof(FreeTrain).GetMethod("reverseByWagon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         private static readonly System.Reflection.FieldInfo AddedAiTrainsField =
             typeof(controls).GetField("addedAITrainsDictionary", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        private static readonly System.Reflection.FieldInfo TrainsField =
+            typeof(controls).GetField("trains", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        private static readonly System.Reflection.FieldInfo OgPanelField =
+            typeof(ObjectsGenerator).GetField("panel", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         private static readonly System.Reflection.FieldInfo FreeTrainTempField =
             typeof(controls).GetField("freetrain_temp", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         private static readonly System.Reflection.FieldInfo PositionalSourcesField =
@@ -136,6 +140,9 @@ namespace ElectricTrainsLan
         private readonly HashSet<byte> activeSentSlots = new HashSet<byte>();
         private readonly Dictionary<Rigidbody, string> knownWagonSource = new Dictionary<Rigidbody, string>();
         private readonly Dictionary<Rigidbody, int> knownWagonTexVersion = new Dictionary<Rigidbody, int>();
+        private readonly Dictionary<FreeTrain, Vector3> sceneFreeInitialPos = new Dictionary<FreeTrain, Vector3>();
+        private readonly HashSet<FreeTrain> dirtySceneFreeTrains = new HashSet<FreeTrain>();
+        private readonly HashSet<FreeTrain> hiddenSceneFreeTrains = new HashSet<FreeTrain>();
         private readonly Dictionary<int, string> cachedWagonDescriptors = new Dictionary<int, string>();
         private readonly Dictionary<int, int> cachedWagonDescriptorTexVer = new Dictionary<int, int>();
         private readonly Dictionary<int, string> cachedWagonDescriptorSource = new Dictionary<int, string>();
@@ -309,6 +316,7 @@ namespace ElectricTrainsLan
 
             Mode = LanMode.None;
             LocalPlayerId = -1;
+            remoteRecoveryRunning = false;
             levelReady = false;
             readySent = false;
             loadingLevel = false;
@@ -323,9 +331,13 @@ namespace ElectricTrainsLan
             activeSentSlots.Clear();
             knownWagonSource.Clear();
             knownWagonTexVersion.Clear();
+            sceneFreeInitialPos.Clear();
+            dirtySceneFreeTrains.Clear();
+            hiddenSceneFreeTrains.Clear();
             cachedWagonDescriptors.Clear();
             cachedWagonDescriptorTexVer.Clear();
             cachedWagonDescriptorSource.Clear();
+            LanPatches.ClearSwitchTracking();
             cachedCtrl = null;
             cachedAddedTrains = null;
             lastSwitchStates = null;
@@ -422,6 +434,15 @@ namespace ElectricTrainsLan
             MainTrain train = ctrl != null ? ctrl.train : null;
             if (train != null)
             {
+                if (train != lastActiveTrain)
+                {
+                    if (lastActiveTrain != null && !ownedTrains.Contains(lastActiveTrain) && ownedTrains.Count < 16)
+                    {
+                        ownedTrains.Add(lastActiveTrain);
+                    }
+                    LanPatches.EnsureMainTrainRuntimeRefs(train);
+                    ghosts.DisarmCollidersNear(train);
+                }
                 ghosts.SetTemplate(train);
                 if (!ownedTrains.Contains(train) && ownedTrains.Count < 16)
                 {
@@ -509,6 +530,12 @@ namespace ElectricTrainsLan
 
             if (loadingLevel && Time.realtimeSinceStartup - sceneLoadedAt < 3f) return false;
 
+            if (ObjectsGenerator.OG != null && OgPanelField != null)
+            {
+                GameObject loadPanel = OgPanelField.GetValue(ObjectsGenerator.OG) as GameObject;
+                if (loadPanel != null && loadPanel.activeSelf) return false;
+            }
+
             if (!ctrl.keyboard_input_enabled)
             {
                 LanUI ui = LanUI.Instance;
@@ -519,6 +546,7 @@ namespace ElectricTrainsLan
 
         private void OnLevelReady()
         {
+            SeedSceneTrainsAndInitialPositions();
             if (Mode == LanMode.Host)
             {
                 LanPlayer host = FindPlayer(0);
@@ -538,6 +566,95 @@ namespace ElectricTrainsLan
                     readySent = true;
                 }
                 SetStatus("Мир загружен. Вы в игре.");
+            }
+        }
+
+        public void NotifyLocalTrainSwitched(MainTrain oldTrain, MainTrain newTrain)
+        {
+            if (oldTrain != null && !ownedTrains.Contains(oldTrain) && ownedTrains.Count < 16)
+            {
+                ownedTrains.Add(oldTrain);
+            }
+            if (newTrain != null && !ownedTrains.Contains(newTrain) && ownedTrains.Count < 16)
+            {
+                ownedTrains.Add(newTrain);
+            }
+            if (newTrain != null && newTrain.freetrainMirror != null)
+            {
+                dirtySceneFreeTrains.Remove(newTrain.freetrainMirror);
+                byte oldFreeSlot;
+                if (assignedSlots.TryGetValue(newTrain.freetrainMirror, out oldFreeSlot))
+                {
+                    assignedSlots.Remove(newTrain.freetrainMirror);
+                    activeSentSlots.Remove(oldFreeSlot);
+                    if (oldFreeSlot != 0) SendRemoveSlot(oldFreeSlot);
+                }
+            }
+            if (newTrain != null && ghosts != null)
+            {
+                ghosts.DisarmCollidersNear(newTrain);
+            }
+            lastActiveTrain = newTrain;
+        }
+
+        private static GameObject[] GetSceneTrains(controls ctrl)
+        {
+            if (ctrl == null || TrainsField == null) return null;
+            return TrainsField.GetValue(ctrl) as GameObject[];
+        }
+
+        private void SeedSceneTrainsAndInitialPositions()
+        {
+            try
+            {
+                controls ctrl = controls.CTRL;
+                if (ctrl == null) return;
+
+                sceneFreeInitialPos.Clear();
+                dirtySceneFreeTrains.Clear();
+                hiddenSceneFreeTrains.Clear();
+
+                string baseTrainModel = (ObjectsGenerator.OG != null && !string.IsNullOrEmpty(ObjectsGenerator.OG.Main_train_name))
+                    ? ObjectsGenerator.OG.Main_train_name
+                    : "";
+
+                MainTrain[] allMts = UnityEngine.Object.FindObjectsOfType<MainTrain>(true);
+                for (int i = 0; i < allMts.Length; i++)
+                {
+                    MainTrain mt = allMts[i];
+                    if (mt == null || mt.wagon == null) continue;
+                    string src = ResolveBaseTrainName(mt.gameObject);
+                    if (string.IsNullOrEmpty(src) && mt.base_train) src = baseTrainModel;
+                    if (!string.IsNullOrEmpty(src))
+                    {
+                        SeedKnownWagonMetadata(mt.wagon, mt.wagon_tc, mt.Real_wagon_count, src, mt.texture_version, mt);
+                    }
+                }
+
+                GameObject[] sceneTrains = GetSceneTrains(ctrl);
+                if (sceneTrains != null)
+                {
+                    for (int i = 0; i < sceneTrains.Length; i++)
+                    {
+                        GameObject go = sceneTrains[i];
+                        if (go == null) continue;
+                        FreeTrain ft = go.GetComponent<FreeTrain>();
+                        if (ft == null) continue;
+                        string src = !string.IsNullOrEmpty(ft.sourceName) ? ft.sourceName : ResolveBaseTrainName(go);
+                        if (!string.IsNullOrEmpty(src))
+                        {
+                            SeedKnownWagonMetadata(ft.wagon, ft.wagon_tc, ft.Real_wagon_count, src, ft.texture_version, null);
+                        }
+                        if (!ft.base_train && ft.wagon != null && ft.Real_wagon_count > 0 && ft.wagon[0] != null)
+                        {
+                            sceneFreeInitialPos[ft] = ft.wagon[0].transform.position;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("SeedSceneTrainsAndInitialPositions warning: " + ex.Message);
             }
         }
 
@@ -667,8 +784,51 @@ namespace ElectricTrainsLan
                     if (IsFreeTrainAlive(ft)) aliveCount++;
                 }
             }
+            if (ctrl != null && ctrl.freetrainpool != null)
+            {
+                for (int i = 0; i < ctrl.freetrainpool.Length; i++)
+                {
+                    if (IsFreeTrainAlive(ctrl.freetrainpool[i])) aliveCount++;
+                }
+            }
+            if (Mode == LanMode.Host)
+            {
+                ScanDirtySceneFreeTrains(ctrl);
+                foreach (FreeTrain ft in dirtySceneFreeTrains)
+                {
+                    if (IsFreeTrainAlive(ft)) aliveCount++;
+                }
+            }
             if (aliveCount != lastAliveTrackedCount) return true;
             return false;
+        }
+
+        private void ScanDirtySceneFreeTrains(controls ctrl)
+        {
+            if (Mode != LanMode.Host || ctrl == null) return;
+            GameObject[] sceneTrains = GetSceneTrains(ctrl);
+            if (sceneTrains == null) return;
+            for (int i = 0; i < sceneTrains.Length; i++)
+            {
+                GameObject go = sceneTrains[i];
+                if (go == null) continue;
+                FreeTrain ft = go.GetComponent<FreeTrain>();
+                if (ft == null || ft.base_train || ft.wagon == null || ft.Real_wagon_count <= 0) continue;
+                if (dirtySceneFreeTrains.Contains(ft)) continue;
+
+                MainTrain mt = ft.GetComponent<MainTrain>();
+                if (mt != null && ownedTrains.Contains(mt)) continue;
+                if (ft.wagon[0] != null && IsOwnedWagon(ft.wagon[0])) continue;
+
+                Vector3 initPos;
+                bool moved = ft.speed > 0.01f || ft.train_collided ||
+                    (ft.wagon[0] != null && sceneFreeInitialPos.TryGetValue(ft, out initPos) &&
+                     (ft.wagon[0].transform.position - initPos).sqrMagnitude > 0.25f);
+                if (moved)
+                {
+                    dirtySceneFreeTrains.Add(ft);
+                }
+            }
         }
 
         private byte GetOrAssignSlot(UnityEngine.Object trainObj, byte minSlot, byte maxSlot)
@@ -734,36 +894,26 @@ namespace ElectricTrainsLan
             {
                 foreach (FreeTrain ft in added.Values)
                 {
-                    if (!IsFreeTrainAlive(ft))
-                    {
-                        if (ft != null) assignedSlots.Remove(ft);
-                        continue;
-                    }
-                    aliveCount++;
+                    SyncFreeTrainEntry(ft, 16, 63, includeStationary, currentSlots, ref aliveCount, ref anyMoving);
+                }
+            }
 
-                    int max = Mathf.Min(ft.Real_wagon_count, ft.wagon.Length);
-                    for (int i = 0; i < max; i++)
-                    {
-                        Rigidbody rb = ft.wagon[i];
-                        if (rb == null) continue;
-                        if (!string.IsNullOrEmpty(ft.sourceName)) knownWagonSource[rb] = ft.sourceName;
-                        if (ft.texture_version != 0) knownWagonTexVersion[rb] = ft.texture_version;
-                    }
+            if (ctrl != null && ctrl.freetrainpool != null)
+            {
+                for (int i = 0; i < ctrl.freetrainpool.Length; i++)
+                {
+                    SyncFreeTrainEntry(ctrl.freetrainpool[i], 16, 63, includeStationary, currentSlots, ref aliveCount, ref anyMoving);
+                }
+            }
 
-                    if (IsOwnedWagon(ft.wagon[0])) continue;
-
-                    byte slot = GetOrAssignSlot(ft, 16, 63);
-                    if (slot == 0) continue;
-                    currentSlots.Add(slot);
-
-                    bool moving = ft.speed > 0.01f;
-                    if (moving) anyMoving = true;
-
-                    if (includeStationary || moving)
-                    {
-                        PlayerSnapshot snap = CaptureFreeTrainSnapshot(ft, slot);
-                        if (snap != null) SendSnapshot(snap);
-                    }
+            if (Mode == LanMode.Host)
+            {
+                ScanDirtySceneFreeTrains(ctrl);
+                foreach (FreeTrain ft in dirtySceneFreeTrains)
+                {
+                    MainTrain mt = ft != null ? ft.GetComponent<MainTrain>() : null;
+                    if (mt != null && ownedTrains.Contains(mt)) continue;
+                    SyncFreeTrainEntry(ft, 64, 127, includeStationary, currentSlots, ref aliveCount, ref anyMoving);
                 }
             }
 
@@ -785,6 +935,47 @@ namespace ElectricTrainsLan
                 {
                     activeSentSlots.Add(s);
                 }
+            }
+        }
+
+        private void SyncFreeTrainEntry(
+            FreeTrain ft,
+            byte minSlot,
+            byte maxSlot,
+            bool includeStationary,
+            HashSet<byte> currentSlots,
+            ref int aliveCount,
+            ref bool anyMoving)
+        {
+            if (!IsFreeTrainAlive(ft))
+            {
+                if (ft != null) assignedSlots.Remove(ft);
+                return;
+            }
+            aliveCount++;
+
+            string ftSrc = (!string.IsNullOrEmpty(ft.sourceName) && !GhostTrain.IsRuntimePoolOrGenericTrainName(ft.sourceName))
+                ? ft.sourceName
+                : ResolveBaseTrainName(ft.gameObject);
+            SeedKnownWagonMetadata(ft.wagon, ft.wagon_tc, ft.Real_wagon_count, ftSrc, ft.texture_version, null);
+
+            if (IsOwnedWagon(ft.wagon[0]))
+            {
+                assignedSlots.Remove(ft);
+                return;
+            }
+
+            byte slot = GetOrAssignSlot(ft, minSlot, maxSlot);
+            if (slot == 0) return;
+            currentSlots.Add(slot);
+
+            bool moving = ft.speed > 0.01f;
+            if (moving) anyMoving = true;
+
+            if (includeStationary || moving)
+            {
+                PlayerSnapshot snap = CaptureFreeTrainSnapshot(ft, slot);
+                if (snap != null) SendSnapshot(snap);
             }
         }
 
@@ -853,27 +1044,121 @@ namespace ElectricTrainsLan
         {
             if (trainObj == null) return "";
             string clean = GhostTrain.CleanVisualName(trainObj.name);
-            if ((string.IsNullOrEmpty(clean) || string.Equals(clean, "train", StringComparison.OrdinalIgnoreCase)) &&
-                ObjectsGenerator.OG != null && !string.IsNullOrEmpty(ObjectsGenerator.OG.Main_train_name))
+            int customIdx = clean.IndexOf("_custom_", StringComparison.Ordinal);
+            if (customIdx > 0) clean = clean.Substring(0, customIdx);
+            if (GhostTrain.IsRuntimePoolOrGenericTrainName(clean))
             {
-                return ObjectsGenerator.OG.Main_train_name;
+                return "";
             }
             return clean;
+        }
+
+        private static string ResolveTrainPrefabName(MainTrain mt, FreeTrain ft)
+        {
+            if (ft != null && !string.IsNullOrEmpty(ft.sourceName) && !GhostTrain.IsRuntimePoolOrGenericTrainName(ft.sourceName))
+            {
+                return ResolveCleanPrefabString(ft.sourceName);
+            }
+            if (mt != null)
+            {
+                string mtName = ResolveBaseTrainName(mt.gameObject);
+                if (!string.IsNullOrEmpty(mtName)) return mtName;
+                if (mt.base_train && ObjectsGenerator.OG != null && !string.IsNullOrEmpty(ObjectsGenerator.OG.Main_train_name))
+                {
+                    return ObjectsGenerator.OG.Main_train_name;
+                }
+            }
+            if (ft != null)
+            {
+                string ftName = ResolveBaseTrainName(ft.gameObject);
+                if (!string.IsNullOrEmpty(ftName)) return ftName;
+                if (ft.base_train && ObjectsGenerator.OG != null && !string.IsNullOrEmpty(ObjectsGenerator.OG.Main_train_name))
+                {
+                    return ObjectsGenerator.OG.Main_train_name;
+                }
+            }
+            return "";
+        }
+
+        private static string ResolveCleanPrefabString(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string clean = GhostTrain.CleanVisualName(raw);
+            int customIdx = clean.IndexOf("_custom_", StringComparison.Ordinal);
+            if (customIdx > 0) clean = clean.Substring(0, customIdx);
+            return GhostTrain.IsRuntimePoolOrGenericTrainName(clean) ? "" : clean;
+        }
+
+        private void SeedKnownWagonMetadata(
+            Rigidbody[] bodies,
+            TrainCollisionMain[] tcs,
+            int realCount,
+            string fallbackSource,
+            int fallbackTexVersion,
+            MainTrain ownerMt)
+        {
+            if (bodies == null || realCount <= 0) return;
+            int max = Mathf.Min(realCount, bodies.Length);
+            string cleanFallback = ResolveCleanPrefabString(fallbackSource);
+
+            for (int i = 0; i < max; i++)
+            {
+                Rigidbody rb = bodies[i];
+                if (rb == null) continue;
+                TrainCollisionMain tc = (tcs != null && i < tcs.Length) ? tcs[i] : rb.GetComponent<TrainCollisionMain>();
+
+                if (!knownWagonSource.ContainsKey(rb))
+                {
+                    string wagonSrc = "";
+                    if (tc != null && tc.is_mt_train && tc.mt_this_train != null)
+                    {
+                        wagonSrc = ResolveTrainPrefabName(tc.mt_this_train, tc.mt_this_train.freetrainMirror);
+                    }
+                    if (string.IsNullOrEmpty(wagonSrc) && tc != null && tc.ft != null && !string.IsNullOrEmpty(tc.ft.sourceName))
+                    {
+                        wagonSrc = ResolveCleanPrefabString(tc.ft.sourceName);
+                    }
+                    if (string.IsNullOrEmpty(wagonSrc) && (ownerMt == null || tc == null || !tc.is_mt_train || tc.mt_this_train == ownerMt))
+                    {
+                        wagonSrc = cleanFallback;
+                    }
+                    if (!string.IsNullOrEmpty(wagonSrc))
+                    {
+                        knownWagonSource[rb] = wagonSrc;
+                    }
+                }
+
+                int texVer = 0;
+                if (tc != null && tc.force_texture_version >= 0) texVer = tc.force_texture_version;
+                else if (tc != null && tc.is_mt_train && tc.mt_this_train != null && tc.mt_this_train.texture_version != 0) texVer = tc.mt_this_train.texture_version;
+                else if (tc != null && tc.ft != null && tc.ft.texture_version != 0) texVer = tc.ft.texture_version;
+                else if (ownerMt == null || tc == null || !tc.is_mt_train || tc.mt_this_train == ownerMt) texVer = fallbackTexVersion;
+
+                if (texVer != 0 && !knownWagonTexVersion.ContainsKey(rb))
+                {
+                    knownWagonTexVersion[rb] = texVer;
+                }
+            }
         }
 
         private PlayerSnapshot CaptureFreeTrainSnapshot(FreeTrain ft, byte trainSlot)
         {
             if (ft == null || ft.wagon == null || ft.Real_wagon_count <= 0) return null;
 
-            string trainName = !string.IsNullOrEmpty(ft.sourceName)
-                ? ft.sourceName
-                : ResolveBaseTrainName(ft.gameObject);
+            MainTrain mirrorMt = ft.GetComponent<MainTrain>();
+            string trainName = ResolveTrainPrefabName(mirrorMt, ft);
+            SeedKnownWagonMetadata(ft.wagon, ft.wagon_tc, ft.Real_wagon_count, trainName, ft.texture_version, null);
+
+            if (string.IsNullOrEmpty(trainName) && ft.wagon_tc != null && ft.wagon_tc.Length > 0)
+            {
+                trainName = ResolveWagonSourceName(ft.wagon[0], ft.wagon_tc[0]);
+            }
 
             List<WagonTransform> wagons;
             List<string> visualNames;
             List<byte> doorAnims;
             List<sbyte> doorSides;
-            BuildWagonsAndDescriptors(ft.wagon, ft.wagon_tc, ft.Real_wagon_count, null, ft, ft.texture_version, trainName,
+            BuildWagonsAndDescriptors(ft.wagon, ft.wagon_tc, ft.Real_wagon_count, null, ft, ft.texture_version, null,
                 out wagons, out visualNames, out doorAnims, out doorSides);
             if (wagons.Count == 0) return null;
 
@@ -912,6 +1197,9 @@ namespace ElectricTrainsLan
         {
             if (train == null || train.wagon == null || train.Real_wagon_count <= 0) return null;
 
+            string baseTrainName = ResolveTrainPrefabName(train, train.freetrainMirror);
+            SeedKnownWagonMetadata(train.wagon, train.wagon_tc, train.Real_wagon_count, baseTrainName, train.texture_version, train);
+
             List<WagonTransform> wagons;
             List<string> visualNames;
             List<byte> doorAnims;
@@ -927,7 +1215,7 @@ namespace ElectricTrainsLan
             }
             if (string.IsNullOrEmpty(trainName))
             {
-                trainName = ResolveBaseTrainName(train.gameObject);
+                trainName = baseTrainName;
             }
 
             float doorAnim = train.door_anim;
@@ -1057,14 +1345,23 @@ namespace ElectricTrainsLan
             }
             if (tc != null && tc.ft != null && !string.IsNullOrEmpty(tc.ft.sourceName))
             {
-                return tc.ft.sourceName;
+                string ftSrc = ResolveCleanPrefabString(tc.ft.sourceName);
+                if (!string.IsNullOrEmpty(ftSrc)) return ftSrc;
+            }
+            if (tc != null && tc.is_mt_train && tc.mt_this_train != null)
+            {
+                string mtSrc = ResolveTrainPrefabName(tc.mt_this_train, tc.mt_this_train.freetrainMirror);
+                if (!string.IsNullOrEmpty(mtSrc)) return mtSrc;
             }
             if (body != null)
             {
                 FreeTrain parentFt = body.GetComponentInParent<FreeTrain>(true);
-                if (parentFt != null && !string.IsNullOrEmpty(parentFt.sourceName))
+                if (parentFt != null)
                 {
-                    return parentFt.sourceName;
+                    string pSrc = !string.IsNullOrEmpty(parentFt.sourceName)
+                        ? ResolveCleanPrefabString(parentFt.sourceName)
+                        : ResolveBaseTrainName(parentFt.gameObject);
+                    if (!string.IsNullOrEmpty(pSrc)) return pSrc;
                 }
             }
             return "";
@@ -1239,7 +1536,7 @@ namespace ElectricTrainsLan
 
                         if (levelReady)
                         {
-                            SendSaveTo(player);
+                            if (!player.SaveSent) SendSaveTo(player);
                             if (aiSync != null)
                             {
                                 List<AiSpawnData> dynSpawns = aiSync.GetAllDynamicSpawns();
@@ -1264,6 +1561,7 @@ namespace ElectricTrainsLan
                         snapshot.ReceivedAt = Time.realtimeSinceStartup;
                         player.LastStateAt = snapshot.ReceivedAt;
 
+                        TryHideUntouchedSceneDuplicate(snapshot);
                         ghosts.Apply(snapshot, player.Name);
                         BroadcastToReady(Protocol.State(snapshot), playerId);
                         break;
@@ -1386,6 +1684,23 @@ namespace ElectricTrainsLan
                         horn.AiName = "";
                         BroadcastToReady(Protocol.Horn(horn), playerId);
                         PlayRemoteHorn(horn);
+                        break;
+                    }
+                    case Protocol.MsgRecoverTrain:
+                    {
+                        int targetPlayerId, recCur, recInc, recPpCur;
+                        byte targetSlot;
+                        Vector3 recPos, recPosRev;
+                        int[] recPp, recPpInc;
+                        Protocol.ParseRecoverTrain(reader, out targetPlayerId, out targetSlot, out recCur, out recInc, out recPos, out recPosRev, out recPpCur, out recPp, out recPpInc);
+                        if (targetPlayerId == 0)
+                        {
+                            HandleIncomingRecoverTrain(targetSlot, recCur, recInc, recPos, recPosRev, recPpCur, recPp, recPpInc);
+                        }
+                        else
+                        {
+                            s.Send(targetPlayerId, Protocol.RecoverTrain(targetPlayerId, targetSlot, recCur, recInc, recPos, recPosRev, recPpCur, recPp, recPpInc));
+                        }
                         break;
                     }
                 }
@@ -1518,6 +1833,7 @@ namespace ElectricTrainsLan
                         }
                         player.LastStateAt = snapshot.ReceivedAt;
 
+                        TryHideUntouchedSceneDuplicate(snapshot);
                         ghosts.Apply(snapshot, player.Name);
                         break;
                     }
@@ -1647,6 +1963,19 @@ namespace ElectricTrainsLan
                         if (horn.PlayerId != LocalPlayerId)
                         {
                             PlayRemoteHorn(horn);
+                        }
+                        break;
+                    }
+                    case Protocol.MsgRecoverTrain:
+                    {
+                        int targetPlayerId, recCur, recInc, recPpCur;
+                        byte targetSlot;
+                        Vector3 recPos, recPosRev;
+                        int[] recPp, recPpInc;
+                        Protocol.ParseRecoverTrain(reader, out targetPlayerId, out targetSlot, out recCur, out recInc, out recPos, out recPosRev, out recPpCur, out recPp, out recPpInc);
+                        if (targetPlayerId == LocalPlayerId)
+                        {
+                            HandleIncomingRecoverTrain(targetSlot, recCur, recInc, recPos, recPosRev, recPpCur, recPp, recPpInc);
                         }
                         break;
                     }
@@ -1797,6 +2126,56 @@ namespace ElectricTrainsLan
             }
         }
 
+        private void TryHideUntouchedSceneDuplicate(PlayerSnapshot snapshot)
+        {
+            if (snapshot == null || string.IsNullOrEmpty(snapshot.TrainName) || snapshot.Wagons == null || snapshot.Wagons.Length == 0)
+            {
+                return;
+            }
+            controls ctrl = controls.CTRL;
+            GameObject[] sceneTrains = GetSceneTrains(ctrl);
+            if (sceneTrains == null) return;
+
+            Vector3 snapHead = snapshot.Wagons[0].Position;
+            Vector3 snapTail = snapshot.Wagons[snapshot.Wagons.Length - 1].Position;
+
+            for (int i = 0; i < sceneTrains.Length; i++)
+            {
+                GameObject go = sceneTrains[i];
+                if (go == null) continue;
+                FreeTrain ft = go.GetComponent<FreeTrain>();
+                if (ft == null || ft.base_train || !ft.enabled || hiddenSceneFreeTrains.Contains(ft)) continue;
+                if (ft.wagon == null || ft.Real_wagon_count != snapshot.Wagons.Length) continue;
+                if (ft.wagon[0] != null && IsOwnedWagon(ft.wagon[0])) continue;
+
+                string src = ResolveTrainPrefabName(ft.GetComponent<MainTrain>(), ft);
+                if (!string.Equals(src, snapshot.TrainName, StringComparison.Ordinal)) continue;
+
+                // Match by position proximity (within 8m of head or tail) so only the exact claimed depot/scene train is hidden.
+                Vector3 localHead = ft.wagon[0] != null ? ft.wagon[0].transform.position : Vector3.zero;
+                Rigidbody lastRb = ft.wagon[ft.Real_wagon_count - 1];
+                Vector3 localTail = lastRb != null ? lastRb.transform.position : localHead;
+                bool nearMatch =
+                    (localHead - snapHead).sqrMagnitude < 64f ||
+                    (localHead - snapTail).sqrMagnitude < 64f ||
+                    (localTail - snapHead).sqrMagnitude < 64f;
+                if (!nearMatch) continue;
+
+                hiddenSceneFreeTrains.Add(ft);
+                dirtySceneFreeTrains.Remove(ft);
+                PathAnalizer pa = PathAnalizer.PA;
+                if (pa != null) ClearTrainIdFromPathAnalizer(pa, ft.train_id);
+                Dictionary<int, TrainCollisionMain> tcDict =
+                    WagonTcDictField != null ? (WagonTcDictField.GetValue(ctrl) as Dictionary<int, TrainCollisionMain>) : null;
+                if (tcDict != null)
+                {
+                    try { ft.RemoveWagonsFromDictionary(ref tcDict); } catch { }
+                }
+                ft.Hide_Train();
+                return;
+            }
+        }
+
         private void HandleIncomingCollision(byte slot, ushort wagonIndex, Vector3 impactPoint)
         {
             controls ctrl = controls.CTRL;
@@ -1838,12 +2217,42 @@ namespace ElectricTrainsLan
                 }
             }
 
-            if (tcs == null || realCount <= 0) return;
-            int idx = Mathf.Clamp(wagonIndex, 0, Mathf.Min(realCount, tcs.Length) - 1);
-            TrainCollisionMain targetTc = tcs[idx];
+            const float maxImpactSqDist = 900f; // 30m tolerance so delayed packets don't derail a newly switched train
+            TrainCollisionMain targetTc = PickValidCollisionWagon(tcs, realCount, wagonIndex, impactPoint, maxImpactSqDist);
+            if (targetTc == null && slot == 0)
+            {
+                // Player may have just switched off the hit train into ownedTrains before MsgCollision arrived.
+                for (int i = 0; i < ownedTrains.Count && targetTc == null; i++)
+                {
+                    MainTrain parked = ownedTrains[i];
+                    if (parked == null || parked == ctrl.train) continue;
+                    bool mirrorActive = !parked.enabled && parked.freetrainMirror != null && parked.freetrainMirror.enabled;
+                    TrainCollisionMain[] pTcs = mirrorActive ? parked.freetrainMirror.wagon_tc : parked.wagon_tc;
+                    int pCount = mirrorActive ? parked.freetrainMirror.Real_wagon_count : parked.Real_wagon_count;
+                    targetTc = PickValidCollisionWagon(pTcs, pCount, wagonIndex, impactPoint, maxImpactSqDist);
+                }
+            }
             if (targetTc == null || targetTc.collided) return;
 
             LanPatches.ForceDerailLocalWagonAtPoint(targetTc, impactPoint);
+        }
+
+        private static TrainCollisionMain PickValidCollisionWagon(
+            TrainCollisionMain[] tcs,
+            int realCount,
+            ushort wagonIndex,
+            Vector3 impactPoint,
+            float maxImpactSqDist)
+        {
+            if (tcs == null || realCount <= 0) return null;
+            int idx = Mathf.Clamp(wagonIndex, 0, Mathf.Min(realCount, tcs.Length) - 1);
+            TrainCollisionMain tc = tcs[idx];
+            if (tc == null) return null;
+            if ((tc.transform.position - impactPoint).sqrMagnitude <= maxImpactSqDist)
+            {
+                return tc;
+            }
+            return null;
         }
 
         private void HandleIncomingAiCollision(string aiName, ushort wagonIndex)
@@ -1982,6 +2391,419 @@ namespace ElectricTrainsLan
                     if (HighlightPathMethod != null) { try { HighlightPathMethod.Invoke(pa, null); } catch { } }
                 }
             }
+        }
+
+        private bool remoteRecoveryRunning;
+
+        public void TryRecoverGhostWithCrane(int targetPlayerId, byte targetSlot)
+        {
+            if (!IsConnected || !levelReady || targetPlayerId < 0 || targetPlayerId == LocalPlayerId) return;
+            if (remoteRecoveryRunning) return;
+
+            controls ctrl = controls.CTRL;
+            MainTrain craneTrain = ctrl != null ? ctrl.train : null;
+            if (craneTrain == null || craneTrain.train_collided || !craneTrain.contains_repair_wagon) return;
+            if (craneTrain.speed > 0.3f)
+            {
+                SetStatus("Остановите восстановительный поезд перед подъёмом.");
+                return;
+            }
+
+            GhostTrain ghost;
+            if (ghosts == null || !ghosts.TryGetGhost(targetPlayerId, targetSlot, out ghost) || !ghost.Collided)
+            {
+                return;
+            }
+
+            // Require crane to be reasonably close (< 120m) so recovery feels grounded.
+            Vector3 headPos;
+            Quaternion headRot;
+            if (ghost.TryGetHeadTransform(out headPos, out headRot) &&
+                (headPos - craneTrain.pos).sqrMagnitude > 120f * 120f)
+            {
+                SetStatus("Подъедьте ближе восстановительным поездом (до 120 м).");
+                return;
+            }
+
+            StartCoroutine(RunRemoteRecoveryCoroutine(targetPlayerId, targetSlot));
+        }
+
+        private System.Collections.IEnumerator RunRemoteRecoveryCoroutine(int targetPlayerId, byte targetSlot)
+        {
+            remoteRecoveryRunning = true;
+            controls ctrl = controls.CTRL;
+            MainTrain crane = ctrl != null ? ctrl.train : null;
+            if (ctrl == null || crane == null || crane.train_collided)
+            {
+                remoteRecoveryRunning = false;
+                yield break;
+            }
+
+            AudioManager am = AudioManagerField != null ? (AudioManagerField.GetValue(ctrl) as AudioManager) : AudioManager.AM;
+            if (am != null)
+            {
+                try { am.Play_UI_Sound_Unpaused(am.menu_click); } catch { }
+            }
+
+            try { ctrl.recover_slider_control(0f, true); } catch { }
+            float elapsed = 0f;
+            const float duration = 1.4f;
+            float nextSoundAt = 0f;
+            while (elapsed < duration)
+            {
+                if (ctrl == null || ctrl.train == null || ctrl.train != crane || crane.train_collided)
+                {
+                    try { ctrl.recover_slider_control(0f, false); } catch { }
+                    remoteRecoveryRunning = false;
+                    yield break;
+                }
+                if (elapsed >= nextSoundAt && am != null)
+                {
+                    nextSoundAt = elapsed + 0.55f;
+                    try { am.Play_Positional_Sound(am.repair, crane.pos, am.max_main_sound_distance, 0.6f); } catch { }
+                }
+                elapsed += Time.deltaTime;
+                try { ctrl.recover_slider_control(Mathf.Clamp01(elapsed / duration), true); } catch { }
+                yield return null;
+            }
+
+            try { ctrl.recover_slider_control(1f, true); } catch { }
+            try { ctrl.recover_slider_control_hide_invoke(); } catch { }
+
+            int[] ppCopy = crane.points_passed != null ? (int[])crane.points_passed.Clone() : new int[0];
+            int[] ppiCopy = crane.points_passed_increment != null ? (int[])crane.points_passed_increment.Clone() : new int[0];
+            byte[] msg = Protocol.RecoverTrain(
+                targetPlayerId,
+                targetSlot,
+                crane.cur,
+                crane.increment,
+                crane.pos,
+                crane.pos_for_reverse,
+                crane.points_passed_cur,
+                ppCopy,
+                ppiCopy);
+
+            if (Mode == LanMode.Host && server != null)
+            {
+                server.Send(targetPlayerId, msg);
+            }
+            else if (Mode == LanMode.Client && client != null)
+            {
+                client.Send(msg);
+            }
+
+            SetStatus("Состав игрока поставлен на рельсы.");
+            remoteRecoveryRunning = false;
+        }
+
+        private void HandleIncomingRecoverTrain(
+            byte slot,
+            int craneCur,
+            int craneIncrement,
+            Vector3 cranePos,
+            Vector3 cranePosForReverse,
+            int cranePointsPassedCur,
+            int[] cranePointsPassed,
+            int[] cranePointsPassedInc)
+        {
+            controls ctrl = controls.CTRL;
+            if (ctrl == null) return;
+
+            MainTrain targetMt = null;
+            FreeTrain targetFt = null;
+
+            if (slot == 0)
+            {
+                if (ctrl.train != null && ctrl.train.train_collided)
+                {
+                    targetMt = ctrl.train;
+                }
+                else
+                {
+                    for (int i = 0; i < ownedTrains.Count; i++)
+                    {
+                        MainTrain mt = ownedTrains[i];
+                        if (mt == null) continue;
+                        if (mt.train_collided || (mt.freetrainMirror != null && mt.freetrainMirror.enabled && mt.freetrainMirror.train_collided))
+                        {
+                            targetMt = mt;
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                UnityEngine.Object obj = FindAssignedObjectBySlot(slot);
+                targetMt = obj as MainTrain;
+                targetFt = obj as FreeTrain;
+                if (targetMt != null && !targetMt.enabled && targetMt.freetrainMirror != null && targetMt.freetrainMirror.enabled)
+                {
+                    targetFt = targetMt.freetrainMirror;
+                }
+            }
+
+            if (targetFt != null && (targetMt == null || !targetMt.enabled))
+            {
+                RecoverLocalFreeTrain(ctrl, targetFt, craneCur, craneIncrement, cranePos, cranePosForReverse, cranePointsPassedCur, cranePointsPassed, cranePointsPassedInc);
+                return;
+            }
+            if (targetMt != null)
+            {
+                if (!targetMt.enabled && targetMt.freetrainMirror != null && targetMt.freetrainMirror.enabled)
+                {
+                    RecoverLocalFreeTrain(ctrl, targetMt.freetrainMirror, craneCur, craneIncrement, cranePos, cranePosForReverse, cranePointsPassedCur, cranePointsPassed, cranePointsPassedInc);
+                }
+                else
+                {
+                    RecoverLocalMainTrain(ctrl, targetMt, craneCur, craneIncrement, cranePos, cranePosForReverse, cranePointsPassedCur, cranePointsPassed, cranePointsPassedInc);
+                }
+            }
+        }
+
+        private bool TryComputeTrackPosAheadOfCrane(
+            controls ctrl,
+            float[] firstAxisDist,
+            float[] secondAxisDist,
+            float lastAxisDist,
+            int realWagonCount,
+            int craneCur,
+            int craneIncrement,
+            Vector3 cranePos,
+            Vector3 cranePosForReverse,
+            int cranePointsPassedCur,
+            int[] cranePointsPassed,
+            int[] cranePointsPassedInc,
+            out Vector3 outPos,
+            out Vector3 outPosForRev,
+            out int outCur,
+            out int outIncrement,
+            out int outPpCur,
+            out int[] outPp,
+            out int[] outPpi)
+        {
+            outPos = cranePos;
+            outPosForRev = cranePosForReverse;
+            outCur = craneCur;
+            outIncrement = craneIncrement;
+            outPpCur = cranePointsPassedCur;
+            outPp = cranePointsPassed;
+            outPpi = cranePointsPassedInc;
+
+            if (ctrl == null || ctrl.freetrainpool == null || PathAnalizer.PA == null) return false;
+            PathAnalizer pa = PathAnalizer.PA;
+            if (craneCur < 0 || (pa.station_border != null && craneCur < pa.station_border.Length && pa.station_border[craneCur] == -10))
+            {
+                return false;
+            }
+
+            FreeTrain helper = null;
+            for (int i = ctrl.freetrainpool.Length - 1; i >= 0; i--)
+            {
+                if (ctrl.freetrainpool[i] != null && !ctrl.freetrainpool[i].enabled)
+                {
+                    helper = ctrl.freetrainpool[i];
+                    break;
+                }
+            }
+            if (helper == null || helper.first_axis_distance == null || helper.points_passed == null ||
+                realWagonCount <= 0 || realWagonCount > helper.first_axis_distance.Length)
+            {
+                return false;
+            }
+
+            helper.speed = 0f;
+            helper.calc_speed = 0f;
+            helper.pos = cranePos;
+            helper.pos_for_reverse = cranePosForReverse;
+            helper.cur = craneCur;
+            helper.increment = craneIncrement;
+            helper.points_passed_cur = cranePointsPassedCur;
+            helper.Real_wagon_count = realWagonCount;
+            helper.last_axis_distance = lastAxisDist;
+            Array.Copy(firstAxisDist, helper.first_axis_distance, realWagonCount);
+            Array.Copy(secondAxisDist, helper.second_axis_distance, realWagonCount);
+            if (cranePointsPassed != null && cranePointsPassed.Length == helper.points_passed.Length)
+            {
+                Array.Copy(cranePointsPassed, helper.points_passed, cranePointsPassed.Length);
+            }
+            if (cranePointsPassedInc != null && cranePointsPassedInc.Length == helper.points_passed_increment.Length)
+            {
+                Array.Copy(cranePointsPassedInc, helper.points_passed_increment, cranePointsPassedInc.Length);
+            }
+
+            helper.pos = helper.first_axis_pos_for_repair();
+            helper.points_passed_wagon_cur = helper.points_passed_cur;
+            helper.axis_P = helper.pos;
+            if (helper.length_not_enough_for_repair > 0f)
+            {
+                return false;
+            }
+
+            outPos = helper.pos;
+            outPosForRev = helper.pos_for_reverse;
+            outCur = helper.cur;
+            outIncrement = helper.increment;
+            outPpCur = helper.points_passed_cur;
+            outPp = (int[])helper.points_passed.Clone();
+            outPpi = (int[])helper.points_passed_increment.Clone();
+            return true;
+        }
+
+        private void RecoverLocalMainTrain(
+            controls ctrl,
+            MainTrain mt,
+            int craneCur,
+            int craneIncrement,
+            Vector3 cranePos,
+            Vector3 cranePosForReverse,
+            int cranePointsPassedCur,
+            int[] cranePointsPassed,
+            int[] cranePointsPassedInc)
+        {
+            if (mt == null || mt.wagon == null || mt.Real_wagon_count <= 0) return;
+
+            Vector3 newPos;
+            Vector3 newPosRev;
+            int newCur, newInc, newPpCur;
+            int[] newPp;
+            int[] newPpi;
+            if (TryComputeTrackPosAheadOfCrane(ctrl, mt.first_axis_distance, mt.second_axis_distance, mt.last_axis_distance,
+                mt.Real_wagon_count, craneCur, craneIncrement, cranePos, cranePosForReverse, cranePointsPassedCur,
+                cranePointsPassed, cranePointsPassedInc, out newPos, out newPosRev, out newCur, out newInc, out newPpCur, out newPp, out newPpi))
+            {
+                mt.pos = newPos;
+                mt.pos_for_reverse = newPosRev;
+                mt.cur = newCur;
+                mt.increment = newInc;
+                mt.points_passed_cur = newPpCur;
+                if (newPp != null && mt.points_passed != null && newPp.Length == mt.points_passed.Length)
+                {
+                    Array.Copy(newPp, mt.points_passed, newPp.Length);
+                }
+                if (newPpi != null && mt.points_passed_increment != null && newPpi.Length == mt.points_passed_increment.Length)
+                {
+                    Array.Copy(newPpi, mt.points_passed_increment, newPpi.Length);
+                }
+            }
+
+            mt.speed = 0f;
+            mt.calc_speed = 0f;
+            mt.engine_force_mult = 0f;
+            mt.brake_force_mult = 0f;
+            mt.crash_brake_force = 0f;
+            mt.train_collided = false;
+            mt.train_disabled = false;
+
+            int count = Mathf.Min(mt.Real_wagon_count, mt.wagon.Length);
+            for (int i = 0; i < count; i++)
+            {
+                if (mt.wagon[i] == null) continue;
+                mt.wagon[i].gameObject.SetActive(true);
+                mt.wagon[i].useGravity = false;
+                mt.wagon[i].isKinematic = false;
+                mt.wagon[i].velocity = Vector3.zero;
+                mt.wagon[i].angularVelocity = Vector3.zero;
+                if (mt.wagon_collided != null && i < mt.wagon_collided.Length) mt.wagon_collided[i] = false;
+                if (mt.wagon_tc != null && i < mt.wagon_tc.Length && mt.wagon_tc[i] != null)
+                {
+                    mt.wagon_tc[i].collided = false;
+                    mt.wagon_tc[i].need_to_station = false;
+                }
+            }
+
+            LanPatches.EnsureMainTrainRuntimeRefs(mt);
+            mt.enabled = true;
+            mt.setpos();
+            mt.reinit_block_points();
+            mt.SetParamsAtSwitch();
+            if (!mt.is_electric)
+            {
+                mt.SmokeEnableDisable(true);
+            }
+            if (mt.freetrainMirror != null)
+            {
+                mt.freetrainMirror.train_collided = false;
+            }
+            if (ghosts != null) ghosts.DisarmCollidersNear(mt);
+            SetStatus("Восстановительный поезд поставил вас на рельсы!");
+        }
+
+        private void RecoverLocalFreeTrain(
+            controls ctrl,
+            FreeTrain ft,
+            int craneCur,
+            int craneIncrement,
+            Vector3 cranePos,
+            Vector3 cranePosForReverse,
+            int cranePointsPassedCur,
+            int[] cranePointsPassed,
+            int[] cranePointsPassedInc)
+        {
+            if (ft == null || ft.wagon == null || ft.Real_wagon_count <= 0) return;
+
+            ft.StopAllCoroutines();
+
+            Vector3 newPos;
+            Vector3 newPosRev;
+            int newCur, newInc, newPpCur;
+            int[] newPp;
+            int[] newPpi;
+            if (TryComputeTrackPosAheadOfCrane(ctrl, ft.first_axis_distance, ft.second_axis_distance, ft.last_axis_distance,
+                ft.Real_wagon_count, craneCur, craneIncrement, cranePos, cranePosForReverse, cranePointsPassedCur,
+                cranePointsPassed, cranePointsPassedInc, out newPos, out newPosRev, out newCur, out newInc, out newPpCur, out newPp, out newPpi))
+            {
+                ft.pos = newPos;
+                ft.pos_for_reverse = newPosRev;
+                ft.cur = newCur;
+                ft.increment = newInc;
+                ft.points_passed_cur = newPpCur;
+                if (newPp != null && ft.points_passed != null && newPp.Length == ft.points_passed.Length)
+                {
+                    Array.Copy(newPp, ft.points_passed, newPp.Length);
+                }
+                if (newPpi != null && ft.points_passed_increment != null && newPpi.Length == ft.points_passed_increment.Length)
+                {
+                    Array.Copy(newPpi, ft.points_passed_increment, newPpi.Length);
+                }
+            }
+
+            ft.speed = 0f;
+            ft.calc_speed = 0f;
+            ft.train_collided = false;
+            if (ft.maintrainMirror != null)
+            {
+                ft.maintrainMirror.train_collided = false;
+                ft.maintrainMirror.train_disabled = false;
+            }
+
+            int count = Mathf.Min(ft.Real_wagon_count, ft.wagon.Length);
+            for (int i = 0; i < count; i++)
+            {
+                if (ft.wagon[i] == null) continue;
+                ft.wagon[i].gameObject.SetActive(true);
+                ft.wagon[i].useGravity = false;
+                ft.wagon[i].isKinematic = false;
+                ft.wagon[i].velocity = Vector3.zero;
+                ft.wagon[i].angularVelocity = Vector3.zero;
+                if (ft.wagon_collided != null && i < ft.wagon_collided.Length) ft.wagon_collided[i] = false;
+                if (ft.wagon_tc != null && i < ft.wagon_tc.Length && ft.wagon_tc[i] != null)
+                {
+                    ft.wagon_tc[i].collided = false;
+                    ft.wagon_tc[i].need_to_station = false;
+                    if (ft.wagon_tc[i].mt_this_train != null)
+                    {
+                        ft.wagon_tc[i].mt_this_train.train_collided = false;
+                        ft.wagon_tc[i].mt_this_train.train_disabled = false;
+                    }
+                }
+            }
+
+            ft.enabled = true;
+            ft.setpos();
+            ft.occupy_all_points();
+            if (ctrl.train != null && ghosts != null) ghosts.DisarmCollidersNear(ctrl.train);
+            SetStatus("Восстановительный поезд поставил состав на рельсы!");
         }
 
         public void TryRequestSwitchToGhost(int ownerId, byte slot)
@@ -2671,9 +3493,13 @@ namespace ElectricTrainsLan
             activeSentSlots.Clear();
             knownWagonSource.Clear();
             knownWagonTexVersion.Clear();
+            sceneFreeInitialPos.Clear();
+            dirtySceneFreeTrains.Clear();
+            hiddenSceneFreeTrains.Clear();
             cachedWagonDescriptors.Clear();
             cachedWagonDescriptorTexVer.Clear();
             cachedWagonDescriptorSource.Clear();
+            LanPatches.ClearSwitchTracking();
             cachedCtrl = null;
             cachedAddedTrains = null;
             lastSwitchStates = null;
