@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 6;
+        public const byte Version = 8;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -39,6 +39,15 @@ namespace ElectricTrainsLan.Net
         public const byte MsgCreateAi = 22;
         public const byte MsgHorn = 23;
         public const byte MsgRecoverTrain = 24;
+        public const byte MsgWorldReset = 25;
+        public const byte MsgRequestRestart = 26;
+        public const byte MsgAssignSpawn = 27;
+        public const byte MsgRecoverAi = 28;
+        public const byte MsgTrainAccess = 29;
+        public const byte MsgRemoveSceneTrain = 30;
+        public const byte MsgTargetsSync = 31;
+        public const byte MsgRoadEventsSync = 32;
+        public const byte MsgRoadEventAction = 33;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
@@ -219,6 +228,7 @@ namespace ElectricTrainsLan.Net
 
         private static void WriteSnapshotBody(BinaryWriter w, PlayerSnapshot snapshot)
         {
+            w.Write(snapshot.NetworkId);
             w.Write(snapshot.PlayerId);
             w.Write(snapshot.TrainSlot);
             w.Write(snapshot.SenderTime);
@@ -230,7 +240,18 @@ namespace ElectricTrainsLan.Net
             if (snapshot.Collided) flags |= 8;
             if (snapshot.Reversed) flags |= 16;
             if (snapshot.Switchable) flags |= 32;
+            if (snapshot.AccessOpen) flags |= 64;
             w.Write(flags);
+            w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.RepairMode * 255f), 0, 255));
+            w.Write(snapshot.RepairType);
+            byte fxFlags = 0;
+            if (snapshot.RailCleanerActive) fxFlags |= 1;
+            if (snapshot.GrinderActive) fxFlags |= 2;
+            if (snapshot.SnowplowActive) fxFlags |= 4;
+            w.Write(fxFlags);
+            w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.TrackRepairAnim * 255f), 0, 255));
+            w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.TrackReloadAnim * 255f), 0, 255));
+            w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.SnowplowAnim * 255f), 0, 255));
             w.Write(snapshot.DoorAnim);
             w.Write(snapshot.StationSide);
             int count = snapshot.Wagons != null ? snapshot.Wagons.Length : 0;
@@ -272,6 +293,7 @@ namespace ElectricTrainsLan.Net
         private static PlayerSnapshot ReadSnapshotBody(BinaryReader r)
         {
             PlayerSnapshot s = new PlayerSnapshot();
+            s.NetworkId = r.ReadUInt32();
             s.PlayerId = r.ReadInt32();
             s.TrainSlot = r.ReadByte();
             s.SenderTime = r.ReadSingle();
@@ -283,6 +305,16 @@ namespace ElectricTrainsLan.Net
             s.Collided = (flags & 8) != 0;
             s.Reversed = (flags & 16) != 0;
             s.Switchable = (flags & 32) != 0;
+            s.AccessOpen = (flags & 64) != 0;
+            s.RepairMode = r.ReadByte() / 255f;
+            s.RepairType = r.ReadByte();
+            byte fxFlags = r.ReadByte();
+            s.RailCleanerActive = (fxFlags & 1) != 0;
+            s.GrinderActive = (fxFlags & 2) != 0;
+            s.SnowplowActive = (fxFlags & 4) != 0;
+            s.TrackRepairAnim = r.ReadByte() / 255f;
+            s.TrackReloadAnim = r.ReadByte() / 255f;
+            s.SnowplowAnim = r.ReadByte() / 255f;
             s.DoorAnim = r.ReadSingle();
             s.StationSide = r.ReadSByte();
             s.TrainName = r.ReadString();
@@ -315,6 +347,7 @@ namespace ElectricTrainsLan.Net
                 for (int t = 0; t < trainCount; t++)
                 {
                     AiTrainSample s = trains[t];
+                    w.Write(s.NetworkId);
                     w.Write(s.Name ?? "");
                     byte flags = 0;
                     if (s.Active) flags |= 1;
@@ -356,6 +389,7 @@ namespace ElectricTrainsLan.Net
             for (int t = 0; t < trainCount; t++)
             {
                 AiTrainSample s = new AiTrainSample();
+                s.NetworkId = r.ReadUInt32();
                 s.Name = r.ReadString();
                 byte flags = r.ReadByte();
                 s.Active = (flags & 1) != 0;
@@ -493,6 +527,14 @@ namespace ElectricTrainsLan.Net
                 w.Write(data.WagonDoorAnims != null && i < data.WagonDoorAnims.Length ? data.WagonDoorAnims[i] : 0f);
                 w.Write(data.WagonDoorSides != null && i < data.WagonDoorSides.Length ? data.WagonDoorSides[i] : 0);
             }
+
+            int wsCount = data.WagonSourceNames != null ? Math.Min(data.WagonSourceNames.Length, MaxWagons) : 0;
+            w.Write((ushort)wsCount);
+            for (int i = 0; i < wsCount; i++)
+            {
+                w.Write(data.WagonSourceNames[i] ?? "");
+                w.Write(data.WagonTextureVersions != null && i < data.WagonTextureVersions.Length ? data.WagonTextureVersions[i] : 0);
+            }
         }
 
         private static TrainTransferData ReadTransferBody(BinaryReader r)
@@ -541,6 +583,16 @@ namespace ElectricTrainsLan.Net
                 d.SecondAxisDistance[i] = r.ReadSingle();
                 d.WagonDoorAnims[i] = r.ReadSingle();
                 d.WagonDoorSides[i] = r.ReadInt32();
+            }
+
+            int wsCount = r.ReadUInt16();
+            if (wsCount > MaxWagons) throw new InvalidDataException("transfer wagon source count " + wsCount);
+            d.WagonSourceNames = new string[wsCount];
+            d.WagonTextureVersions = new int[wsCount];
+            for (int i = 0; i < wsCount; i++)
+            {
+                d.WagonSourceNames[i] = r.ReadString();
+                d.WagonTextureVersions[i] = r.ReadInt32();
             }
             return d;
         }
@@ -680,6 +732,113 @@ namespace ElectricTrainsLan.Net
                 pointsPassed[i] = r.ReadInt32();
                 pointsPassedInc[i] = r.ReadInt32();
             }
+        }
+
+        public static byte[] WorldReset()
+        {
+            return Build(MsgWorldReset, null);
+        }
+
+        public static byte[] RequestRestart()
+        {
+            return Build(MsgRequestRestart, null);
+        }
+
+        public static byte[] AssignSpawn(int cur, int increment, UnityEngine.Vector3 pos, UnityEngine.Vector3 posForReverse)
+        {
+            return Build(MsgAssignSpawn, w =>
+            {
+                w.Write(cur);
+                w.Write(increment);
+                w.Write(pos.x);
+                w.Write(pos.y);
+                w.Write(pos.z);
+                w.Write(posForReverse.x);
+                w.Write(posForReverse.y);
+                w.Write(posForReverse.z);
+            });
+        }
+
+        public static void ParseAssignSpawn(BinaryReader r, out int cur, out int increment, out UnityEngine.Vector3 pos, out UnityEngine.Vector3 posForReverse)
+        {
+            cur = r.ReadInt32();
+            increment = r.ReadInt32();
+            pos = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            posForReverse = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+        }
+
+        public static byte[] RecoverAi(string aiName)
+        {
+            return Build(MsgRecoverAi, w => w.Write(aiName ?? ""));
+        }
+
+        public static byte[] TrainAccess(int playerId, bool accessOpen)
+        {
+            return Build(MsgTrainAccess, w =>
+            {
+                w.Write(playerId);
+                w.Write(accessOpen);
+            });
+        }
+
+        public static byte[] RemoveSceneTrain(string trainName, UnityEngine.Vector3 pos)
+        {
+            return Build(MsgRemoveSceneTrain, w =>
+            {
+                w.Write(trainName ?? "");
+                w.Write(pos.x);
+                w.Write(pos.y);
+                w.Write(pos.z);
+            });
+        }
+
+        public static void ParseRemoveSceneTrain(BinaryReader r, out string trainName, out UnityEngine.Vector3 pos)
+        {
+            trainName = r.ReadString();
+            pos = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+        }
+
+        public static byte[] TargetsSync(int currentTarget, Targets[] targets)
+        {
+            return Build(MsgTargetsSync, w =>
+            {
+                w.Write(currentTarget);
+                int len = targets != null ? targets.Length : 0;
+                if (len > 64) len = 64;
+                w.Write((ushort)len);
+                for (int i = 0; i < len; i++)
+                {
+                    Targets t = targets[i];
+                    if (t == null)
+                    {
+                        w.Write(-100);
+                        continue;
+                    }
+                    w.Write(t.type);
+                    w.Write(t.station);
+                    w.Write(t.path);
+                    w.Write(t.direction);
+                    w.Write(t.start);
+                    w.Write(t.end);
+                    w.Write(t.targetString ?? "none");
+                    w.Write(t.completeTime);
+                    w.Write(t.timeLimit);
+                }
+            });
+        }
+
+        public static byte[] RoadEventsSync(Action<BinaryWriter> writeBody)
+        {
+            return Build(MsgRoadEventsSync, writeBody);
+        }
+
+        public static byte[] RoadEventAction(byte kind, ushort index)
+        {
+            return Build(MsgRoadEventAction, w =>
+            {
+                w.Write(kind);
+                w.Write(index);
+            });
         }
 
         public static string SafeName(string name)

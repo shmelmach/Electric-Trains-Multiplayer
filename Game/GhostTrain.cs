@@ -37,6 +37,14 @@ namespace ElectricTrainsLan.Game
         public byte DoorOpenType;
         public float LastDoorAnim = -1f;
         public Vector3 Velocity;
+
+        // Special train effects (cleaner, grinder, track repair, snowplow)
+        public ParticleSystem[] RailCleanerParticles;
+        public float[] RailCleanerParticleRates;
+        public ParticleSystem[] GrinderParticles;
+        public ParticleSystem[] SnowplowParticles;
+        public Animator TrackRepairAnimator;
+        public Animator[] SnowplowAnimators;
     }
 
     /// <summary>
@@ -67,10 +75,24 @@ namespace ElectricTrainsLan.Game
         private bool lastReversed;
         private bool lastCollided;
         private bool lastSwitchable;
+        private float lastRepairMode = -1f;
+        private bool hasSpecialFxState;
+        private bool lastRailCleanerActive;
+        private bool lastGrinderActive;
+        private bool lastSnowplowActive;
+        private float lastTrackRepairAnim = -1f;
+        private float lastTrackReloadAnim = -1f;
+        private float lastSnowplowAnim = -1f;
 
+        private static readonly int StrelaAnimHash = Animator.StringToHash("animValue");
+        private static readonly int ReloadAnimHash = Animator.StringToHash("reloadValue");
+        private static readonly int SnowplowOpenHash = Animator.StringToHash("OpenCloseValue");
+
+        public uint NetworkId { get; private set; }
         public float CurrentSpeed { get; private set; }
         public bool Collided { get; private set; }
         public bool Switchable { get; private set; }
+        public bool AccessOpen { get; private set; } = true;
         public string CurrentTrainName { get { return currentTrainName; } }
         public Transform HeadTransform { get { return wagons.Count > 0 ? wagons[0].Container : null; } }
 
@@ -79,7 +101,7 @@ namespace ElectricTrainsLan.Game
             if (!collidersArmed || local == null || local.wagon == null || local.Real_wagon_count <= 0) return;
 
             int localCount = Mathf.Min(local.Real_wagon_count, local.wagon.Length);
-            const float minSqDist = 25f * 25f;
+            const float minSqDist = 3.5f * 3.5f;
             bool tooClose = false;
             for (int i = 0; i < wagons.Count && !tooClose; i++)
             {
@@ -104,13 +126,24 @@ namespace ElectricTrainsLan.Game
             {
                 if (wagons[i].Container != null)
                 {
-                    wagons[i].Container.gameObject.layer = 2;
+                    wagons[i].Container.gameObject.layer = Collided ? 0 : 2;
                 }
                 Collider[] cols = wagons[i].Colliders;
                 if (cols == null) continue;
                 for (int j = 0; j < cols.Length; j++)
                 {
-                    if (cols[j] != null) cols[j].enabled = false;
+                    if (cols[j] != null)
+                    {
+                        if (Collided)
+                        {
+                            cols[j].isTrigger = false;
+                            cols[j].enabled = true;
+                        }
+                        else
+                        {
+                            cols[j].enabled = false;
+                        }
+                    }
                 }
             }
         }
@@ -121,11 +154,25 @@ namespace ElectricTrainsLan.Game
             return Vector3.zero;
         }
 
+        public bool TryGetWagonTransform(int index, out Vector3 pos, out Quaternion rot)
+        {
+            if (index >= 0 && index < wagons.Count && wagons[index].Container != null)
+            {
+                pos = wagons[index].Container.position;
+                rot = wagons[index].Container.rotation;
+                return true;
+            }
+            pos = Vector3.zero;
+            rot = Quaternion.identity;
+            return false;
+        }
+
         private static readonly MaterialPropertyBlock SharedPropBlock = new MaterialPropertyBlock();
         private static readonly Quaternion DoorRot = Quaternion.AngleAxis(75f, Vector3.up);
         private static readonly Quaternion DoorRotInverse = Quaternion.AngleAxis(-75f, Vector3.up);
         private static readonly Dictionary<string, Texture> TextureCache = new Dictionary<string, Texture>(StringComparer.Ordinal);
         private static readonly Dictionary<string, GameObject> PrefabCache = new Dictionary<string, GameObject>(StringComparer.Ordinal);
+        private static readonly Dictionary<int, int> TexInstanceIdToVersion = new Dictionary<int, int>();
 
         private struct SceneWagonCandidate
         {
@@ -148,6 +195,7 @@ namespace ElectricTrainsLan.Game
             sceneCacheBuiltAt = -100f;
             TextureCache.Clear();
             PrefabCache.Clear();
+            TexInstanceIdToVersion.Clear();
         }
 
         public GhostTrain(MainTrain template, int playerId, byte trainSlot, string name, float interpolationDelay)
@@ -253,21 +301,51 @@ namespace ElectricTrainsLan.Game
                 hasLightState = false;
                 lastCollided = false;
                 lastSwitchable = false;
+                lastRepairMode = -1f;
+                hasSpecialFxState = false;
+                lastRailCleanerActive = false;
+                lastGrinderActive = false;
+                lastSnowplowActive = false;
+                lastTrackRepairAnim = -1f;
+                lastTrackReloadAnim = -1f;
+                lastSnowplowAnim = -1f;
                 if (wagons.Count == 0) return;
             }
 
+            NetworkId = snapshot.NetworkId;
             CurrentSpeed = snapshot.Speed;
             Collided = snapshot.Collided;
             Switchable = snapshot.Switchable;
+            AccessOpen = snapshot.AccessOpen;
 
             if (snapshot.Collided && !lastCollided)
             {
                 lastCollided = true;
+                EnsureCollidersRaycastableWhileDisarmed();
                 TriggerCrashEffects();
             }
             else if (!snapshot.Collided && lastCollided)
             {
                 lastCollided = false;
+                buffer.Clear();
+                ClearCrashEffects();
+                if (!collidersArmed)
+                {
+                    for (int i = 0; i < wagons.Count; i++)
+                    {
+                        if (wagons[i].Container != null) wagons[i].Container.gameObject.layer = 2;
+                        Collider[] cols = wagons[i].Colliders;
+                        if (cols == null) continue;
+                        for (int j = 0; j < cols.Length; j++)
+                        {
+                            if (cols[j] != null)
+                            {
+                                cols[j].isTrigger = false;
+                                cols[j].enabled = false;
+                            }
+                        }
+                    }
+                }
             }
 
             if (TrainSlot >= 1 && lastSwitchable != snapshot.Switchable)
@@ -296,6 +374,176 @@ namespace ElectricTrainsLan.Game
                 lastReversed = snapshot.Reversed;
                 ApplyLights(effectiveHeadlights, snapshot.InsideLights, snapshot.Reversed);
             }
+
+            ApplyCraneAnimation(snapshot.RepairMode, snapshot.RepairType);
+            ApplySpecialAnimations(snapshot);
+        }
+
+        private static void ToggleParticleArray(ParticleSystem[] systems, bool active, float fallbackRate, float[] perSystemRates = null)
+        {
+            if (systems == null) return;
+            for (int i = 0; i < systems.Length; i++)
+            {
+                ParticleSystem ps = systems[i];
+                if (ps == null) continue;
+                ParticleSystem.EmissionModule em = ps.emission;
+                if (active)
+                {
+                    if (!ps.gameObject.activeSelf) ps.gameObject.SetActive(true);
+                    em.enabled = true;
+                    float desiredRate = (perSystemRates != null && i < perSystemRates.Length && perSystemRates[i] > 0f)
+                        ? perSystemRates[i]
+                        : fallbackRate;
+                    if (desiredRate > 0f && em.rateOverTime.constant < desiredRate)
+                    {
+                        em.rateOverTime = desiredRate;
+                    }
+                    if (!ps.isPlaying) ps.Play(true);
+                }
+                else
+                {
+                    em.enabled = false;
+                    if (ps.isPlaying) ps.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+                }
+            }
+        }
+
+        private void ApplySpecialAnimations(PlayerSnapshot snapshot)
+        {
+            bool cleanerChanged = !hasSpecialFxState || lastRailCleanerActive != snapshot.RailCleanerActive;
+            bool grinderChanged = !hasSpecialFxState || lastGrinderActive != snapshot.GrinderActive;
+            bool snowplowFxChanged = !hasSpecialFxState || lastSnowplowActive != snapshot.SnowplowActive;
+            bool repairAnimChanged = lastTrackRepairAnim < 0f ||
+                Mathf.Abs(lastTrackRepairAnim - snapshot.TrackRepairAnim) > 0.004f ||
+                Mathf.Abs(lastTrackReloadAnim - snapshot.TrackReloadAnim) > 0.004f;
+            bool snowplowAnimChanged = lastSnowplowAnim < 0f ||
+                Mathf.Abs(lastSnowplowAnim - snapshot.SnowplowAnim) > 0.004f ||
+                snowplowFxChanged;
+
+            hasSpecialFxState = true;
+            lastRailCleanerActive = snapshot.RailCleanerActive;
+            lastGrinderActive = snapshot.GrinderActive;
+            lastSnowplowActive = snapshot.SnowplowActive;
+            lastTrackRepairAnim = snapshot.TrackRepairAnim;
+            lastTrackReloadAnim = snapshot.TrackReloadAnim;
+            lastSnowplowAnim = snapshot.SnowplowAnim;
+
+            if (!cleanerChanged && !grinderChanged && !snowplowFxChanged && !repairAnimChanged && !snowplowAnimChanged)
+            {
+                return;
+            }
+
+            for (int i = 0; i < wagons.Count; i++)
+            {
+                GhostWagon w = wagons[i];
+                if (cleanerChanged && w.RailCleanerParticles != null)
+                {
+                    ToggleParticleArray(w.RailCleanerParticles, snapshot.RailCleanerActive, 120f, w.RailCleanerParticleRates);
+                }
+                if (grinderChanged && w.GrinderParticles != null)
+                {
+                    ToggleParticleArray(w.GrinderParticles, snapshot.GrinderActive, 35f);
+                }
+                if (snowplowFxChanged && w.SnowplowParticles != null)
+                {
+                    ToggleParticleArray(w.SnowplowParticles, snapshot.SnowplowActive, 30f);
+                }
+                if (repairAnimChanged && w.TrackRepairAnimator != null)
+                {
+                    if (!w.TrackRepairAnimator.enabled) w.TrackRepairAnimator.enabled = true;
+                    w.TrackRepairAnimator.SetFloat(StrelaAnimHash, snapshot.TrackRepairAnim);
+                    w.TrackRepairAnimator.SetFloat(ReloadAnimHash, snapshot.TrackReloadAnim);
+                }
+                if (snowplowAnimChanged && w.SnowplowAnimators != null)
+                {
+                    for (int a = 0; a < w.SnowplowAnimators.Length; a++)
+                    {
+                        Animator spAnim = w.SnowplowAnimators[a];
+                        if (spAnim == null) continue;
+                        if (!spAnim.enabled) spAnim.enabled = true;
+                        bool isLowerBlade = (a % 2) == 1;
+                        float val = (isLowerBlade && snapshot.SnowplowActive) ? 1f : snapshot.SnowplowAnim;
+                        spAnim.SetFloat(SnowplowOpenHash, val);
+                    }
+                }
+            }
+        }
+
+        private void EnsureCollidersRaycastableWhileDisarmed()
+        {
+            if (collidersArmed) return;
+            for (int i = 0; i < wagons.Count; i++)
+            {
+                if (wagons[i].Container != null)
+                {
+                    wagons[i].Container.gameObject.layer = 0;
+                }
+                Collider[] cols = wagons[i].Colliders;
+                if (cols == null) continue;
+                for (int j = 0; j < cols.Length; j++)
+                {
+                    if (cols[j] != null)
+                    {
+                        cols[j].isTrigger = false;
+                        cols[j].enabled = true;
+                    }
+                }
+            }
+        }
+
+        private void ApplyCraneAnimation(float repairMode, byte repairType)
+        {
+            bool goingUp = repairMode > 0.01f && lastRepairMode <= 0.01f;
+            bool goingDown = repairMode < 0.99f && lastRepairMode >= 0.99f;
+            if (!goingUp && !goingDown)
+            {
+                if (lastRepairMode < 0f && repairMode > 0.01f)
+                {
+                    goingUp = true;
+                }
+                else
+                {
+                    lastRepairMode = repairMode;
+                    return;
+                }
+            }
+            lastRepairMode = repairMode;
+
+            for (int i = 0; i < wagons.Count; i++)
+            {
+                GameObject vis = wagons[i].VisualGo;
+                if (vis == null) continue;
+                Animation anim = vis.GetComponentInChildren<Animation>(true);
+                if (anim == null) continue;
+
+                string clipName = null;
+                if (goingUp)
+                {
+                    if (repairType == 1 && anim.GetClip("edk300_bashnya_low") != null) clipName = "edk300_bashnya_low";
+                    else if (anim.GetClip("edk300_bashnya") != null) clipName = "edk300_bashnya";
+                    else if (anim.GetClip("kmp65m") != null) clipName = "kmp65m";
+                }
+                else
+                {
+                    if (repairType == 1 && anim.GetClip("edk300_bashnya_low_reversed") != null) clipName = "edk300_bashnya_low_reversed";
+                    else if (anim.GetClip("edk300_bashnya_reversed") != null) clipName = "edk300_bashnya_reversed";
+                    else if (anim.GetClip("kmp65m_reversed") != null) clipName = "kmp65m_reversed";
+                }
+
+                if (!string.IsNullOrEmpty(clipName))
+                {
+                    anim.Play(clipName);
+                    if (goingUp && repairMode >= 0.99f)
+                    {
+                        AnimationState st = anim[clipName];
+                        if (st != null)
+                        {
+                            st.normalizedTime = 1f;
+                            anim.Sample();
+                        }
+                    }
+                }
+            }
         }
 
         private void TriggerCrashEffects()
@@ -313,6 +561,7 @@ namespace ElectricTrainsLan.Game
             {
             }
             UpdateMinimapMarkerColor();
+            TryArmColliders();
         }
 
         private void UpdateMinimapMarkerColor()
@@ -328,11 +577,11 @@ namespace ElectricTrainsLan.Game
             }
             else if (Switchable)
             {
-                c = new Color(0.15f, 0.75f, 1f, 1f);
+                c = new Color(0.3f, 0.85f, 0.45f, 1f);
             }
             else
             {
-                c = new Color(0.25f, 0.35f, 0.85f, 1f);
+                c = new Color(0.55f, 0.55f, 0.65f, 1f);
             }
 
             ApplyMinimapTint(wagons, c);
@@ -559,8 +808,46 @@ namespace ElectricTrainsLan.Game
             return false;
         }
 
+        public static void ClearCrashFxFromObject(GameObject obj)
+        {
+            if (obj == null) return;
+            Smoke_Crash[] smokes = obj.GetComponentsInChildren<Smoke_Crash>(true);
+            for (int i = 0; i < smokes.Length; i++)
+            {
+                Smoke_Crash sc = smokes[i];
+                if (sc == null) continue;
+                ParticleSystem ps = sc.GetComponent<ParticleSystem>();
+                if (ps != null)
+                {
+                    ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                }
+                sc.enabled = false;
+                sc.gameObject.SetActive(false);
+                if (Crash_FX.FX != null)
+                {
+                    sc.transform.SetParent(Crash_FX.FX.transform, false);
+                }
+                else
+                {
+                    sc.transform.SetParent(null, false);
+                }
+            }
+        }
+
+        private void ClearCrashEffects()
+        {
+            for (int i = 0; i < wagons.Count; i++)
+            {
+                if (wagons[i].Container != null)
+                {
+                    ClearCrashFxFromObject(wagons[i].Container.gameObject);
+                }
+            }
+        }
+
         private void ClearWagons()
         {
+            ClearCrashEffects();
             for (int i = 0; i < wagons.Count; i++)
             {
                 if (wagons[i].Container != null)
@@ -582,6 +869,7 @@ namespace ElectricTrainsLan.Game
             int count = snapshot.Wagons.Length;
             currentVisualNames = new string[count];
 
+            string lastValidDescriptor = "";
             for (int i = 0; i < count; i++)
             {
                 string descriptor = (snapshot.WagonVisualNames != null && i < snapshot.WagonVisualNames.Length)
@@ -590,12 +878,22 @@ namespace ElectricTrainsLan.Game
                 currentVisualNames[i] = descriptor;
 
                 GhostWagon wagon = CreateWagon(i, currentTrainName, descriptor, count, PrefabCache);
-                if (wagon == null) break;
+                if (wagon == null && !string.IsNullOrEmpty(lastValidDescriptor))
+                {
+                    wagon = CreateWagon(i, currentTrainName, lastValidDescriptor, count, PrefabCache);
+                }
+                if (wagon == null)
+                {
+                    wagon = CreateWagon(i, currentTrainName, "", count, PrefabCache);
+                }
+                if (wagon == null) continue;
+                if (!string.IsNullOrEmpty(descriptor)) lastValidDescriptor = descriptor;
                 wagon.Container.SetPositionAndRotation(snapshot.Wagons[i].Position, snapshot.Wagons[i].Rotation);
                 wagons.Add(wagon);
             }
 
             UpdateMinimapMarkerColor();
+            TryArmColliders();
         }
 
         public static GhostWagon CreateAiWagonVisual(
@@ -673,7 +971,8 @@ namespace ElectricTrainsLan.Game
             string texName;
             int texVersion;
             string wagonSource;
-            ParseWagonDescriptor(descriptor, out rbName, out childName, out meshName, out texName, out texVersion, out wagonSource);
+            Color32? wagonColor;
+            ParseWagonDescriptor(descriptor, out rbName, out childName, out meshName, out texName, out texVersion, out wagonSource, out wagonColor);
 
             string effectiveTrain = !string.IsNullOrEmpty(wagonSource) ? wagonSource : trainName;
             if (IsRuntimePoolOrGenericTrainName(effectiveTrain)) effectiveTrain = "";
@@ -700,7 +999,7 @@ namespace ElectricTrainsLan.Game
                     Rigidbody prefabRb;
                     Transform prefabVisual;
                     prefabScore = FindInHierarchy(loadedAsset, rbName, childName, meshName, index, out prefabRb, out prefabVisual);
-                    if (prefabVisual != null && (sourceVisual == null || prefabScore > 0 || sceneScore < 90))
+                    if (prefabVisual != null && (sourceVisual == null || prefabScore >= 100 || (prefabScore >= 30 && sceneScore < 100)))
                     {
                         sourceRb = prefabRb;
                         sourceVisual = prefabVisual;
@@ -744,24 +1043,28 @@ namespace ElectricTrainsLan.Game
             visual.transform.localScale = sourceVisual.localScale;
             visual.SetActive(true);
 
+            GhostWagon wagon = new GhostWagon();
+            TrainCollisionMain sourceTc = sourceRb != null ? sourceRb.GetComponent<TrainCollisionMain>() : null;
+            CollectSpecialEffectsBeforeStrip(wagon, container, visual, sourceRb, sourceTc);
             StripGameplayComponents(visual);
 
             if (fromPrefab)
             {
-                ApplyFallbackTextures(visual, texName, texVersion, rbName);
+                ApplyFallbackTextures(visual, texName, texVersion, rbName, wagonColor);
             }
             else
             {
                 CopyMaterialPropertyBlocks(sourceVisual.gameObject, visual);
                 int sourceTexVer = GetSourceTextureVersion(sourceRb);
+                int visualTexVer = DetectVisualTextureVersion(visual, sourceTexVer);
                 string copiedTexName = GetPrimaryTextureName(visual);
-                bool versionDiffers = texVersion != sourceTexVer;
+                bool versionDiffers = texVersion >= 0 && visualTexVer != texVersion;
                 bool texDiffers = !string.IsNullOrEmpty(texName) &&
                     !string.Equals(copiedTexName, texName, StringComparison.Ordinal);
 
-                if (versionDiffers || texDiffers)
+                if (versionDiffers || texDiffers || wagonColor.HasValue)
                 {
-                    ApplyFallbackTextures(visual, texName, texVersion, rbName);
+                    ApplyFallbackTextures(visual, texName, texVersion, rbName, wagonColor);
                 }
             }
 
@@ -784,7 +1087,6 @@ namespace ElectricTrainsLan.Game
             tc.is_mt_train = false;
             tc.collision_type = (byte)(isAiPuppet ? 2 : 0);
             tc.index = index;
-            TrainCollisionMain sourceTc = sourceRb != null ? sourceRb.GetComponent<TrainCollisionMain>() : null;
             if (sourceTc != null)
             {
                 tc.first_axis = sourceTc.first_axis;
@@ -811,9 +1113,8 @@ namespace ElectricTrainsLan.Game
             container.layer = isAiPuppet ? 0 : 2; // Layer 2 until armed for player ghosts
             container.SetActive(true);
             // Keep player GhostWagons untagged so horn_helper ignores them; AI wagons keep tag="wagon".
-            container.tag = isAiPuppet ? "wagon" : "Untagged";
+            container.tag = "wagon";
 
-            GhostWagon wagon = new GhostWagon();
             wagon.Container = container.transform;
             wagon.VisualGo = visual;
             wagon.Body = body;
@@ -881,6 +1182,178 @@ namespace ElectricTrainsLan.Game
             ApplyEmissionTextures(wagon.TrainRenderers, texName, rbName);
             SetupDoors(wagon, visual, sourceRb, sourceTc, loadedAsset);
             return wagon;
+        }
+
+        private static void CollectSpecialEffectsBeforeStrip(
+            GhostWagon wagon,
+            GameObject container,
+            GameObject visual,
+            Rigidbody sourceRb,
+            TrainCollisionMain sourceTc)
+        {
+            if (visual == null) return;
+
+            List<ParticleSystem> cleanerList = null;
+            List<float> cleanerRates = null;
+            HashSet<ParticleSystem> cleanerSeen = null;
+
+            RailDirtCleaner[] cleaners = visual.GetComponentsInChildren<RailDirtCleaner>(true);
+            for (int i = 0; i < cleaners.Length; i++)
+            {
+                RailDirtCleaner rdc = cleaners[i];
+                if (rdc == null) continue;
+                ParticleSystem[] pss = rdc.GetComponentsInChildren<ParticleSystem>(true);
+                if (pss == null || pss.Length == 0) continue;
+                if (cleanerList == null)
+                {
+                    cleanerList = new List<ParticleSystem>(pss.Length);
+                    cleanerRates = new List<float>(pss.Length);
+                    cleanerSeen = new HashSet<ParticleSystem>();
+                }
+                for (int j = 0; j < pss.Length; j++)
+                {
+                    ParticleSystem ps = pss[j];
+                    if (ps == null || !cleanerSeen.Add(ps)) continue;
+                    float r = 120f;
+                    if (ps.name.Contains("Spray Particle System 1") && rdc.sprayParticles1rate > 0.01f) r = rdc.sprayParticles1rate;
+                    else if (ps.name.Contains("Spray Particle System 2") && rdc.sprayParticles2rate > 0.01f) r = rdc.sprayParticles2rate;
+                    else if (ps.name.Contains("Foggy") && rdc.foggyParticlesrate > 0.01f) r = rdc.foggyParticlesrate;
+                    else if (ps.emission.rateOverTime.constant > 0.01f) r = ps.emission.rateOverTime.constant;
+                    cleanerList.Add(ps);
+                    cleanerRates.Add(r);
+                }
+            }
+
+            Snowplow[] snowplows = visual.GetComponentsInChildren<Snowplow>(true);
+            List<ParticleSystem> snowplowFxList = null;
+            HashSet<ParticleSystem> snowplowSeen = null;
+            for (int i = 0; i < snowplows.Length; i++)
+            {
+                if (snowplows[i] == null) continue;
+                ParticleSystem[] pss = snowplows[i].GetComponentsInChildren<ParticleSystem>(true);
+                if (pss == null || pss.Length == 0) continue;
+                if (snowplowFxList == null)
+                {
+                    snowplowFxList = new List<ParticleSystem>(pss.Length);
+                    snowplowSeen = new HashSet<ParticleSystem>();
+                }
+                for (int j = 0; j < pss.Length; j++)
+                {
+                    ParticleSystem ps = pss[j];
+                    if (ps != null && snowplowSeen.Add(ps)) snowplowFxList.Add(ps);
+                }
+            }
+
+            Transform[] transforms = visual.GetComponentsInChildren<Transform>(true);
+            List<ParticleSystem> grinderList = null;
+            for (int i = 0; i < transforms.Length; i++)
+            {
+                Transform t = transforms[i];
+                if (t == null) continue;
+                string tName = t.name;
+
+                if (tName.Contains("Spray Particle System 1") || tName.Contains("Spray Particle System 2") ||
+                    (tName.Contains("Foggy Particle System") && t.GetComponentInParent<Snowplow>() == null &&
+                     (t.parent == null || !string.Equals(t.parent.name, "Dynamic_System", StringComparison.OrdinalIgnoreCase))))
+                {
+                    ParticleSystem ps = t.GetComponent<ParticleSystem>();
+                    if (ps != null)
+                    {
+                        if (cleanerList == null)
+                        {
+                            cleanerList = new List<ParticleSystem>(3);
+                            cleanerRates = new List<float>(3);
+                            cleanerSeen = new HashSet<ParticleSystem>();
+                        }
+                        if (cleanerSeen.Add(ps))
+                        {
+                            float r = ps.emission.rateOverTime.constant > 0.01f
+                                ? ps.emission.rateOverTime.constant
+                                : (tName.Contains("Foggy") ? 60f : 150f);
+                            cleanerList.Add(ps);
+                            cleanerRates.Add(r);
+                        }
+                    }
+                }
+                else if (tName.Contains("rshp48_telejka_shlifovalka") ||
+                         string.Equals(tName, "Sparkles Dust Particle System", StringComparison.OrdinalIgnoreCase))
+                {
+                    ParticleSystem[] pss = t.GetComponentsInChildren<ParticleSystem>(true);
+                    if (pss != null && pss.Length > 0)
+                    {
+                        if (grinderList == null) grinderList = new List<ParticleSystem>(pss.Length);
+                        for (int j = 0; j < pss.Length; j++)
+                        {
+                            if (pss[j] != null) grinderList.Add(pss[j]);
+                        }
+                    }
+                }
+                else if (string.Equals(tName, "Dynamic_System", StringComparison.OrdinalIgnoreCase))
+                {
+                    ParticleSystem[] pss = t.GetComponentsInChildren<ParticleSystem>(true);
+                    if (pss != null && pss.Length > 0)
+                    {
+                        if (snowplowFxList == null)
+                        {
+                            snowplowFxList = new List<ParticleSystem>(pss.Length);
+                            snowplowSeen = new HashSet<ParticleSystem>();
+                        }
+                        for (int j = 0; j < pss.Length; j++)
+                        {
+                            if (pss[j] != null && snowplowSeen.Add(pss[j])) snowplowFxList.Add(pss[j]);
+                        }
+                    }
+                }
+            }
+
+            if (cleanerList != null)
+            {
+                wagon.RailCleanerParticles = cleanerList.ToArray();
+                wagon.RailCleanerParticleRates = cleanerRates.ToArray();
+            }
+            if (grinderList != null) wagon.GrinderParticles = grinderList.ToArray();
+            if (snowplowFxList != null) wagon.SnowplowParticles = snowplowFxList.ToArray();
+
+            Transform plug1 = visual.transform.Find("Plug_1");
+            Transform plug2 = visual.transform.Find("Plug_2");
+            if (plug1 != null || plug2 != null)
+            {
+                List<Animator> spAnims = new List<Animator>(4);
+                string[] paths = { "sdpm2_plug", "sdpm2_plug_niz" };
+                Transform[] plugs = { plug1, plug2 };
+                for (int p = 0; p < plugs.Length; p++)
+                {
+                    if (plugs[p] == null) continue;
+                    for (int k = 0; k < paths.Length; k++)
+                    {
+                        Transform sub = plugs[p].Find(paths[k]);
+                        Animator a = sub != null ? sub.GetComponent<Animator>() : null;
+                        if (a != null)
+                        {
+                            a.enabled = true;
+                            spAnims.Add(a);
+                        }
+                    }
+                }
+                if (spAnims.Count > 0) wagon.SnowplowAnimators = spAnims.ToArray();
+            }
+
+            if (container != null && sourceRb != null)
+            {
+                TrainCollisionMain rbTc = sourceTc ?? sourceRb.GetComponent<TrainCollisionMain>();
+                if (rbTc != null && rbTc.track_repair_wagon)
+                {
+                    Animator srcAnim = sourceRb.GetComponent<Animator>();
+                    if (srcAnim != null && srcAnim.runtimeAnimatorController != null)
+                    {
+                        Animator ghostAnim = container.AddComponent<Animator>();
+                        ghostAnim.runtimeAnimatorController = srcAnim.runtimeAnimatorController;
+                        ghostAnim.avatar = srcAnim.avatar;
+                        ghostAnim.enabled = true;
+                        wagon.TrackRepairAnimator = ghostAnim;
+                    }
+                }
+            }
         }
 
         private static void SetupDoors(
@@ -1116,8 +1589,7 @@ namespace ElectricTrainsLan.Game
             if (local == null || local.wagon == null || local.Real_wagon_count <= 0) return;
 
             int localCount = Mathf.Min(local.Real_wagon_count, local.wagon.Length);
-            // Wagons are ~18-22m long; wait until every wagon center is >25m clear before arming.
-            const float minSqDist = 25f * 25f;
+            const float minSqDist = 3.5f * 3.5f;
 
             for (int i = 0; i < wagons.Count; i++)
             {
@@ -1133,19 +1605,25 @@ namespace ElectricTrainsLan.Game
                     }
                 }
 
-                // Also never arm solid colliders while overlapping any local wagon/train (prevents duplicate/added wagon derailments).
                 Collider[] overlaps = Physics.OverlapBox(
                     gPos + Vector3.up * 1.8f,
-                    new Vector3(2.2f, 2.2f, 11f),
+                    new Vector3(1.6f, 1.8f, 4f),
                     wagons[i].Container.rotation);
                 for (int k = 0; k < overlaps.Length; k++)
                 {
                     Collider ov = overlaps[k];
                     if (ov == null || ov.isTrigger) continue;
                     if (root != null && ov.transform.IsChildOf(root.transform)) continue;
-                    if (ov.CompareTag("wagon") || ov.GetComponent<TrainCollisionMain>() != null)
+                    Rigidbody ovRb = ov.attachedRigidbody;
+                    if (ovRb != null)
                     {
-                        return;
+                        for (int j = 0; j < localCount; j++)
+                        {
+                            if (local.wagon[j] == ovRb)
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -1161,7 +1639,11 @@ namespace ElectricTrainsLan.Game
                 if (cols == null) continue;
                 for (int j = 0; j < cols.Length; j++)
                 {
-                    if (cols[j] != null) cols[j].enabled = true;
+                    if (cols[j] != null)
+                    {
+                        cols[j].isTrigger = false;
+                        cols[j].enabled = true;
+                    }
                 }
             }
             if (TrainSlot >= 1)
@@ -1375,23 +1857,42 @@ namespace ElectricTrainsLan.Game
                 }
             }
 
+            if (GetSourceTextureVersion(rb) != texVersion && score > 110)
+            {
+                score = 110;
+            }
+
             return score;
         }
 
         private static int GetSourceTextureVersion(Rigidbody rb)
         {
             if (rb == null) return 0;
+            int declared = 0;
             TrainCollisionMain tc = rb.GetComponent<TrainCollisionMain>();
-            if (tc != null && tc.force_texture_version >= 0) return tc.force_texture_version;
-            if (rb.transform.parent != null)
+            if (tc != null && tc.force_texture_version >= 0)
+            {
+                declared = tc.force_texture_version;
+            }
+            else if (rb.transform.parent != null)
             {
                 FreeTrain ft = rb.transform.parent.GetComponent<FreeTrain>();
-                if (ft != null && ft.texture_version != 0) return ft.texture_version;
-                MainTrain mt = rb.transform.parent.GetComponent<MainTrain>();
-                if (mt != null && mt.texture_version != 0) return mt.texture_version;
+                if (ft != null && ft.texture_version != 0) declared = ft.texture_version;
+                else
+                {
+                    MainTrain mt = rb.transform.parent.GetComponent<MainTrain>();
+                    if (mt != null && mt.texture_version != 0) declared = mt.texture_version;
+                }
             }
-            if (tc != null && tc.ft != null && tc.ft.texture_version != 0) return tc.ft.texture_version;
-            return 0;
+            if (declared == 0 && tc != null && tc.ft != null && tc.ft.texture_version != 0)
+            {
+                declared = tc.ft.texture_version;
+            }
+            if (rb.transform.childCount > 0)
+            {
+                return DetectVisualTextureVersion(rb.transform.GetChild(0).gameObject, declared);
+            }
+            return declared >= 0 ? declared : 0;
         }
 
         private static void FindInTemplateInternal(MainTrain fallbackTemplate, int index, int totalCount, out Rigidbody sourceRb, out Transform sourceVisual)
@@ -1438,7 +1939,7 @@ namespace ElectricTrainsLan.Game
             }
         }
 
-        private static void ApplyFallbackTextures(GameObject visual, string preferredTexName, int texVersion, string rbName)
+        private static void ApplyFallbackTextures(GameObject visual, string preferredTexName, int texVersion, string rbName, Color32? overrideColor)
         {
             Renderer[] renderers = visual.GetComponentsInChildren<Renderer>(true);
             Texture preferredTex = LoadTrainTexture(preferredTexName, texVersion);
@@ -1451,24 +1952,42 @@ namespace ElectricTrainsLan.Game
                 if (!r.sharedMaterial.name.StartsWith("train")) continue;
                 if (r.name.Contains("hull") || (r.transform.parent != null && r.transform.parent.name.Contains("hull"))) continue;
 
-                string partTexName = ResolveRendererTextureName(r, preferredTexName, rbName);
-                Texture tex = LoadTrainTexture(partTexName, texVersion);
-                if (tex == null && partTexName.Contains("_telejka"))
-                {
-                    tex = LoadTrainTexture(partTexName.Replace("_telejka", ""), texVersion);
-                }
-                if (tex == null && partTexName.Contains("_pantograf"))
-                {
-                    tex = LoadTrainTexture(partTexName.Replace("_pantograf", ""), texVersion);
-                }
-                if (tex == null) tex = rbFallbackTex;
-                if (tex == null) tex = preferredTex;
-                if (tex == null) continue;
-
                 SharedPropBlock.Clear();
                 r.GetPropertyBlock(SharedPropBlock);
-                SharedPropBlock.SetTexture("_MainTex", tex);
-                SharedPropBlock.SetColor("_Color", Color.white);
+                Texture existing = SharedPropBlock.GetTexture("_MainTex");
+                Color existingColor = SharedPropBlock.GetColor("_Color");
+
+                Texture tex = null;
+                if (existing != null && !string.IsNullOrEmpty(existing.name))
+                {
+                    tex = LoadTrainTexture(existing.name, texVersion);
+                }
+                if (tex == null)
+                {
+                    string partTexName = ResolveRendererTextureName(r, preferredTexName, rbName);
+                    tex = LoadTrainTexture(partTexName, texVersion);
+                    if (tex == null && partTexName.Contains("_telejka"))
+                    {
+                        tex = LoadTrainTexture(partTexName.Replace("_telejka", ""), texVersion);
+                    }
+                    if (tex == null && partTexName.Contains("_pantograf"))
+                    {
+                        tex = LoadTrainTexture(partTexName.Replace("_pantograf", ""), texVersion);
+                    }
+                    if (tex == null) tex = rbFallbackTex;
+                    if (tex == null) tex = preferredTex;
+                }
+                if (tex == null && !overrideColor.HasValue) continue;
+
+                if (tex != null) SharedPropBlock.SetTexture("_MainTex", tex);
+                if (overrideColor.HasValue)
+                {
+                    SharedPropBlock.SetColor("_Color", overrideColor.Value);
+                }
+                else if (existing == null || existingColor.a <= 0.01f)
+                {
+                    SharedPropBlock.SetColor("_Color", Color.white);
+                }
                 r.SetPropertyBlock(SharedPropBlock);
             }
         }
@@ -1609,7 +2128,29 @@ namespace ElectricTrainsLan.Game
             string meshName = visual != null ? GetPrimaryMeshName(visual.gameObject) : "";
             string texName = visual != null ? GetPrimaryTextureName(visual.gameObject) : "";
             string safeSource = string.IsNullOrEmpty(sourceName) ? "" : sourceName.Replace("|", "");
-            return rbName + "|" + childName + "|" + meshName + "|" + texName + "|" + texVersion + "|" + safeSource;
+            string colorHex = visual != null ? GetPrimaryColorHex(visual.gameObject) : "";
+            return rbName + "|" + childName + "|" + meshName + "|" + texName + "|" + texVersion + "|" + safeSource + "|" + colorHex;
+        }
+
+        private static string GetPrimaryColorHex(GameObject visual)
+        {
+            if (visual == null) return "";
+            Renderer[] renderers = visual.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null || r.sharedMaterial == null) continue;
+                if (!r.sharedMaterial.name.StartsWith("train")) continue;
+                if (r.name.Contains("hull") || (r.transform.parent != null && r.transform.parent.name.Contains("hull"))) continue;
+                SharedPropBlock.Clear();
+                r.GetPropertyBlock(SharedPropBlock);
+                Color c = SharedPropBlock.GetColor("_Color");
+                if (c.a <= 0.001f) c = r.sharedMaterial.color;
+                Color32 c32 = c;
+                if (c32.r == 255 && c32.g == 255 && c32.b == 255 && c32.a == 255) return "";
+                return ColorUtility.ToHtmlStringRGBA(c32);
+            }
+            return "";
         }
 
         private static void ParseWagonDescriptor(
@@ -1619,7 +2160,8 @@ namespace ElectricTrainsLan.Game
             out string meshName,
             out string texName,
             out int texVersion,
-            out string sourceName)
+            out string sourceName,
+            out Color32? wagonColor)
         {
             rbName = "";
             childName = "";
@@ -1627,6 +2169,7 @@ namespace ElectricTrainsLan.Game
             texName = "";
             texVersion = 0;
             sourceName = "";
+            wagonColor = null;
             if (string.IsNullOrEmpty(descriptor)) return;
 
             string[] parts = descriptor.Split('|');
@@ -1638,6 +2181,14 @@ namespace ElectricTrainsLan.Game
                 texName = parts[3];
                 if (parts.Length >= 5) int.TryParse(parts[4], out texVersion);
                 if (parts.Length >= 6) sourceName = parts[5];
+                if (parts.Length >= 7 && !string.IsNullOrEmpty(parts[6]))
+                {
+                    Color parsed;
+                    if (ColorUtility.TryParseHtmlString("#" + parts[6], out parsed))
+                    {
+                        wagonColor = parsed;
+                    }
+                }
             }
             else
             {
@@ -1699,11 +2250,11 @@ namespace ElectricTrainsLan.Game
                    lower.Contains("dver") || lower.Contains("light") || lower.Contains("shadow");
         }
 
-        private static string GetPrimaryTextureName(GameObject visual)
+        private static Texture GetPrimaryTextureObject(GameObject visual)
         {
-            if (visual == null) return "";
+            if (visual == null) return null;
             Renderer[] renderers = visual.GetComponentsInChildren<Renderer>(true);
-            string bestTex = "";
+            Texture bestTex = null;
             float bestSize = -1f;
 
             for (int i = 0; i < renderers.Length; i++)
@@ -1725,10 +2276,48 @@ namespace ElectricTrainsLan.Game
                 if (size > bestSize)
                 {
                     bestSize = size;
-                    bestTex = tex.name;
+                    bestTex = tex;
                 }
             }
             return bestTex;
+        }
+
+        private static string GetPrimaryTextureName(GameObject visual)
+        {
+            Texture tex = GetPrimaryTextureObject(visual);
+            return tex != null ? tex.name : "";
+        }
+
+        public static int DetectVisualTextureVersion(GameObject visual, int fallbackVersion)
+        {
+            if (fallbackVersion > 1000) return fallbackVersion;
+            Texture primary = GetPrimaryTextureObject(visual);
+            if (primary != null && !string.IsNullOrEmpty(primary.name))
+            {
+                int texId = primary.GetInstanceID();
+                int cachedVer;
+                if (TexInstanceIdToVersion.TryGetValue(texId, out cachedVer))
+                {
+                    return cachedVer;
+                }
+
+                Texture baseTex = LoadCachedResourceTexture("textures/trains/" + primary.name);
+                if (baseTex != null && baseTex.GetInstanceID() == texId)
+                {
+                    TexInstanceIdToVersion[texId] = 0;
+                    return 0;
+                }
+                for (int v = 1; v <= 15; v++)
+                {
+                    Texture verTex = LoadCachedResourceTexture("textures/trains/v" + v + "/" + primary.name);
+                    if (verTex != null && verTex.GetInstanceID() == texId)
+                    {
+                        TexInstanceIdToVersion[texId] = v;
+                        return v;
+                    }
+                }
+            }
+            return fallbackVersion >= 0 ? fallbackVersion : 0;
         }
 
         public static bool IsRuntimePoolOrGenericTrainName(string name)
@@ -1736,7 +2325,12 @@ namespace ElectricTrainsLan.Game
             if (string.IsNullOrEmpty(name)) return true;
             string clean = CleanVisualName(name);
             if (string.IsNullOrEmpty(clean)) return true;
-            if (string.Equals(clean, "train", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(clean, "train", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(clean, "FreeTrain", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(clean, "MainTrain", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
             return clean.StartsWith("Maintrain_pool", StringComparison.OrdinalIgnoreCase) ||
                    clean.StartsWith("Freetrain_pool", StringComparison.OrdinalIgnoreCase) ||
                    clean.StartsWith("LAN_Ghost_", StringComparison.OrdinalIgnoreCase);
@@ -1828,7 +2422,7 @@ namespace ElectricTrainsLan.Game
             for (int i = 0; i < behaviours.Length; i++)
             {
                 Behaviour behaviour = behaviours[i];
-                if (behaviour == null || behaviour is Light || behaviour is MonoBehaviour) continue;
+                if (behaviour == null || behaviour is Light || behaviour is MonoBehaviour || behaviour is Animation) continue;
                 behaviour.enabled = false;
             }
 

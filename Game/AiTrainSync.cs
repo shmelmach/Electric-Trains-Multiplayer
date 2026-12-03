@@ -11,6 +11,7 @@ namespace ElectricTrainsLan.Game
 
     public class AiTrainSample
     {
+        public uint NetworkId;
         public string Name;
         public bool Active;
         public bool Collided;
@@ -32,6 +33,7 @@ namespace ElectricTrainsLan.Game
     {
         private class TrackedAi
         {
+            public uint NetworkId;
             public DummyTrain Train;
             public string Name;
             public List<GhostWagon> DynamicWagons;
@@ -44,6 +46,7 @@ namespace ElectricTrainsLan.Game
             public bool LastInsideLights;
             public bool LastActive = true;
             public float LastAppliedDoorAnim = -1f;
+            public int TrackPointHint = -1;
             public Vector3 LastSentHeadPos;
             public byte LastSentFlags;
             public byte LastSentDoorAnim;
@@ -83,8 +86,10 @@ namespace ElectricTrainsLan.Game
 
         private bool initialSceneAiScanned;
         private int nextDynamicPuppetId = 1;
+        private uint nextAiNetworkId = 1000001u;
         private float nextScanAt;
         private float nextFullSyncAt;
+        private float nextClientBlockOccupyAt;
         private float lastClientApplyTime;
 
         public void Clear()
@@ -103,6 +108,7 @@ namespace ElectricTrainsLan.Game
             pendingSpawnBroadcasts.Clear();
             initialSceneAiScanned = false;
             nextDynamicPuppetId = 1;
+            nextAiNetworkId = 1000001u;
             nextScanAt = 0f;
             nextFullSyncAt = 0f;
             lastClientApplyTime = 0f;
@@ -231,8 +237,9 @@ namespace ElectricTrainsLan.Game
                     else
                     {
                         // Far AI trains (not near Host or any connected client) send at ~2 Hz to save CPU/bandwidth.
-                        bool nearAnyPlayer = (hasHostPos && (hostPos - headPos).sqrMagnitude <= entry.DistToMainLimit) ||
-                            (ghosts != null && ghosts.HasAnyPlayerNear(headPos, entry.DistToMainLimit));
+                        float rangeLimit = Mathf.Max(entry.DistToMainLimit, 1440000f);
+                        bool nearAnyPlayer = (hasHostPos && (hostPos - headPos).sqrMagnitude <= rangeLimit) ||
+                            (ghosts != null && ghosts.HasAnyPlayerNear(headPos, rangeLimit));
                         if (!nearAnyPlayer && now - entry.LastSentAt < 0.5f)
                         {
                             continue;
@@ -242,6 +249,7 @@ namespace ElectricTrainsLan.Game
 
                 AiTrainSample sample = new AiTrainSample
                 {
+                    NetworkId = entry.NetworkId,
                     Name = entry.Name,
                     Active = active,
                     Collided = dt.train_collided,
@@ -348,8 +356,12 @@ namespace ElectricTrainsLan.Game
 
             controls ctrl = controls.CTRL;
             MainTrain localTrain = ctrl != null ? ctrl.train : null;
-            Camera cam = Camera.main;
+            Camera cam = Camera.main != null ? Camera.main : Camera.current;
             float renderTime = Time.realtimeSinceStartup - interpolationDelay;
+            float now = Time.realtimeSinceStartup;
+            bool updateBlocks = now >= nextClientBlockOccupyAt;
+            if (updateBlocks) nextClientBlockOccupyAt = now + 0.2f;
+            PathAnalizer pa = updateBlocks ? PathAnalizer.PA : null;
 
             for (int t = 0; t < list.Count; t++)
             {
@@ -365,16 +377,39 @@ namespace ElectricTrainsLan.Game
                 if (!from.Active || from.Wagons == null || from.Wagons.Length == 0 ||
                     to.Wagons == null || to.Wagons.Length == 0)
                 {
+                    if (updateBlocks && entry.TrackPointHint >= 0)
+                    {
+                        ClearClientDummyBlocks(dt.train_id);
+                        entry.TrackPointHint = -1;
+                    }
                     continue;
                 }
 
-                Vector3 headPos = alpha > 0f
-                    ? Vector3.LerpUnclamped(from.Wagons[0].Position, to.Wagons[0].Position, alpha)
+                float posAlpha = Mathf.Clamp(alpha, 0f, 1.05f);
+                float rotAlpha = Mathf.Clamp01(alpha);
+
+                Vector3 headPos = posAlpha > 0f
+                    ? Vector3.LerpUnclamped(from.Wagons[0].Position, to.Wagons[0].Position, posAlpha)
                     : from.Wagons[0].Position;
                 dt.pos = headPos;
 
+                if (updateBlocks && pa != null && !from.Collided)
+                {
+                    int cur = GhostManager.FindNearestTrackPoint(pa, headPos, entry.TrackPointHint);
+                    if (cur >= 0)
+                    {
+                        if (entry.TrackPointHint >= 0 && entry.TrackPointHint != cur && pa.points_block != null &&
+                            entry.TrackPointHint < pa.points_block.Length && cur < pa.points_block.Length &&
+                            pa.points_block[entry.TrackPointHint] != pa.points_block[cur])
+                        {
+                            try { pa.deoccupy(entry.TrackPointHint, dt.train_id); } catch { }
+                        }
+                        entry.TrackPointHint = cur;
+                        try { pa.occupy(cur, dt.train_id); } catch { }
+                    }
+                }
+
                 bool showVisuals = IsVisibleToLocal(dt, entry, headPos, localTrain, cam);
-                float rotAlpha = Mathf.Clamp01(alpha);
 
                 int count = Mathf.Min(
                     Mathf.Min(dt.Real_wagon_count, dt.wagon.Length),
@@ -394,10 +429,10 @@ namespace ElectricTrainsLan.Game
                     bool localCollided = dt.wagon_collided != null && i < dt.wagon_collided.Length && dt.wagon_collided[i];
                     bool hostCollided = from.WagonCollided != null && i < from.WagonCollided.Length && from.WagonCollided[i];
 
-                    Vector3 pos = alpha > 0f
-                        ? Vector3.LerpUnclamped(from.Wagons[i].Position, to.Wagons[i].Position, alpha)
+                    Vector3 pos = posAlpha > 0f
+                        ? Vector3.LerpUnclamped(from.Wagons[i].Position, to.Wagons[i].Position, posAlpha)
                         : from.Wagons[i].Position;
-                    Quaternion rot = alpha > 0f
+                    Quaternion rot = rotAlpha > 0f
                         ? Quaternion.Slerp(from.Wagons[i].Rotation, to.Wagons[i].Rotation, rotAlpha)
                         : from.Wagons[i].Rotation;
 
@@ -540,6 +575,16 @@ namespace ElectricTrainsLan.Game
                     entry.LastActive = false;
                     dt.train_hidden = true;
                     SetAiColliderDisabled(entry);
+                    ClearClientDummyBlocks(dt.train_id);
+                    entry.TrackPointHint = -1;
+                    if (dt.wagon != null)
+                    {
+                        int count = Mathf.Min(dt.Real_wagon_count, dt.wagon.Length);
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (dt.wagon[i] != null) dt.wagon[i].gameObject.SetActive(false);
+                        }
+                    }
                     if (dt.wagon_parent != null)
                     {
                         int count = Mathf.Min(dt.Real_wagon_count, dt.wagon_parent.Length);
@@ -567,6 +612,14 @@ namespace ElectricTrainsLan.Game
                 entry.LastActive = true;
                 dt.train_hidden = false;
                 dt.enabled = true;
+                if (dt.wagon != null)
+                {
+                    int count = Mathf.Min(dt.Real_wagon_count, dt.wagon.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (dt.wagon[i] != null) dt.wagon[i].gameObject.SetActive(true);
+                    }
+                }
                 if (dt.wagon_parent != null)
                 {
                     int count = Mathf.Min(dt.Real_wagon_count, dt.wagon_parent.Length);
@@ -642,7 +695,7 @@ namespace ElectricTrainsLan.Game
 
         private static bool IsVisibleToLocal(DummyTrain dt, TrackedAi entry, Vector3 headPos, MainTrain localTrain, Camera cam)
         {
-            float baseLimit = entry.DistToMainLimit;
+            float baseLimit = Mathf.Max(entry.DistToMainLimit, 1440000f);
 
             if (localTrain != null && localTrain.wagon != null && localTrain.wagon.Length > 0 && localTrain.wagon[0] != null)
             {
@@ -844,7 +897,7 @@ namespace ElectricTrainsLan.Game
                     continue;
                 }
 
-                TrackedAi entry = new TrackedAi { Train = dt, Name = dt.name };
+                TrackedAi entry = new TrackedAi { NetworkId = nextAiNetworkId++, Train = dt, Name = dt.name };
                 CacheReflectionFields(entry, dt);
                 byName[entry.Name] = entry;
                 list.Add(entry);

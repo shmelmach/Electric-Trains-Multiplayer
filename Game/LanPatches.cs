@@ -22,6 +22,8 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(DummyTrain), "deltaTime");
         private static readonly FieldInfo DummyDistToMainField =
             AccessTools.Field(typeof(DummyTrain), "dist_to_main_for_refresh");
+        private static readonly FieldInfo DummyColliderField =
+            AccessTools.Field(typeof(DummyTrain), "collider");
         private static readonly FieldInfo TcRbField =
             AccessTools.Field(typeof(TrainCollisionMain), "rb");
         private static readonly FieldInfo HornedField =
@@ -48,13 +50,52 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(MainTrain), "speed_limit_in_block");
         private static readonly FieldInfo MtPathAnalizerField =
             AccessTools.Field(typeof(MainTrain), "pathanalizer");
-        private static readonly FieldInfo MtFirstAxisField =
+        internal static readonly FieldInfo MtFirstAxisField =
             AccessTools.Field(typeof(MainTrain), "first_axis");
-        private static readonly MethodInfo MtFirstAxisPosMethod =
+        internal static readonly MethodInfo MtFirstAxisPosMethod =
             AccessTools.Method(typeof(MainTrain), "first_axis_pos");
         private static readonly FieldInfo CtrlRepairModeField =
             AccessTools.Field(typeof(controls), "repair_mode");
+        private static readonly FieldInfo CtrlFreeTrainTempField =
+            AccessTools.Field(typeof(controls), "freetrain_temp");
+        private static readonly FieldInfo CtrlMinimapBtn3Field =
+            AccessTools.Field(typeof(controls), "minimap_button_btn_3");
+        private static readonly FieldInfo CtrlMinimapTxt3Field =
+            AccessTools.Field(typeof(controls), "minimap_button_text_3");
+        private static readonly FieldInfo CtrlClickedWagonField =
+            AccessTools.Field(typeof(controls), "clicked_wagon");
+        private static readonly MethodInfo CtrlShowWagonTargetMethod =
+            AccessTools.Method(typeof(controls), "show_wagon_target");
+        private static readonly FieldInfo DtRepairRunningField =
+            AccessTools.Field(typeof(DummyTrain), "repair_train_running");
+        private static readonly FieldInfo CtrlFreeplayField =
+            AccessTools.Field(typeof(controls), "freeplay");
+        private static readonly FieldInfo CtrlMinimapCameraField =
+            AccessTools.Field(typeof(controls), "minimapCamera");
+        private static readonly FieldInfo CtrlMinimapBgField =
+            AccessTools.Field(typeof(controls), "minimapBackground");
+        private static readonly FieldInfo CtrlMinimapMapField =
+            AccessTools.Field(typeof(controls), "minimapMap");
+        private static readonly FieldInfo CtrlMinimapMainTrainField =
+            AccessTools.Field(typeof(controls), "minimapMainTrain");
+        private static readonly FieldInfo CtrlTargetsField =
+            AccessTools.Field(typeof(controls), "targets");
+        private static readonly FieldInfo CtrlCurrentTargetField =
+            AccessTools.Field(typeof(controls), "currentTarget");
+        private static readonly MethodInfo CtrlSetTargetToNoneMethod =
+            AccessTools.Method(typeof(controls), "set_target_to_none");
         private static readonly HashSet<MainTrain> ActivatedBeforeStart = new HashSet<MainTrain>();
+
+        internal static bool IsGamePaused(controls instance)
+        {
+            if (instance == null || PauseField == null) return false;
+            try { return (bool)PauseField.GetValue(instance); } catch { return false; }
+        }
+
+        private static System.Collections.IEnumerator EmptyCoroutine()
+        {
+            yield break;
+        }
 
         internal static void ClearSwitchTracking()
         {
@@ -145,38 +186,115 @@ namespace ElectricTrainsLan.Game
             return true;
         }
 
-        [HarmonyPrefix]
-        [HarmonyPatch(typeof(MainTrain), "switch_train")]
-        private static void SwitchTrainPrefix(MainTrain __instance, out MainTrain __state)
-        {
-            __state = __instance;
-        }
-
         [HarmonyPostfix]
-        [HarmonyPatch(typeof(MainTrain), "switch_train")]
-        private static void SwitchTrainPostfix(MainTrain __state, bool __result)
+        [HarmonyPatch(typeof(controls), "Switch_main_train_everywhere")]
+        private static void SwitchMainTrainEverywherePostfix(controls __instance)
         {
-            if (!__result) return;
-            controls ctrl = controls.CTRL;
-            MainTrain newTrain = ctrl != null ? ctrl.train : null;
-            if (newTrain != null && newTrain != __state)
-            {
-                EnsureMainTrainRuntimeRefs(newTrain);
-            }
+            if (__instance == null || __instance.train == null) return;
+            EnsureMainTrainRuntimeRefs(__instance.train);
             LanManager manager = LanManager.Instance;
             if (manager != null && manager.IsConnected)
             {
-                manager.NotifyLocalTrainSwitched(__state, newTrain);
+                manager.NotifyLocalTrainSwitched(manager.LastActiveTrain, __instance.train);
             }
         }
 
         // ------------------------------------------------------------------ Unpause in LAN
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(controls), "minimap")]
+        private static bool MinimapPrefix(controls __instance, out bool __state)
+        {
+            __state = __instance != null && __instance.minimap_enabled;
+            if (__instance == null) return true;
+
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected) return true;
+
+            try
+            {
+                if (__instance.train != null)
+                {
+                    if (ObjectsGenerator.OG != null) ObjectsGenerator.OG.maintrain = __instance.train;
+                    if (PathAnalizer.PA != null) PathAnalizer.PA.train = __instance.train;
+                }
+
+                if (CtrlTargetsField != null && CtrlCurrentTargetField != null)
+                {
+                    int curIdx = (int)CtrlCurrentTargetField.GetValue(__instance);
+                    Targets[] targets = CtrlTargetsField.GetValue(__instance) as Targets[];
+                    if (targets != null && curIdx >= 0 && curIdx < targets.Length)
+                    {
+                        Targets t = targets[curIdx];
+                        bool brokenTarget = t == null ||
+                            (t.type == 8 && (t.wagons_tc == null || t.wagons_tc.Length == 0 || t.wagons_tc[0] == null)) ||
+                            (t.type == 12 && TrackDamage.TD == null) ||
+                            (t.type == 14 && TrackRoughness.TR == null);
+                        if (brokenTarget)
+                        {
+                            if (CtrlSetTargetToNoneMethod != null)
+                            {
+                                CtrlSetTargetToNoneMethod.Invoke(__instance, null);
+                            }
+                            else
+                            {
+                                CtrlCurrentTargetField.SetValue(__instance, -1);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        [HarmonyFinalizer]
+        [HarmonyPatch(typeof(controls), "minimap")]
+        private static System.Exception MinimapFinalizer(controls __instance, System.Exception __exception, bool __state)
+        {
+            LanManager manager = LanManager.Instance;
+            if (__exception != null && __instance != null)
+            {
+                if (LanManager.LogAction != null)
+                {
+                    LanManager.LogAction("[Minimap] recovered from exception: " + __exception.GetType().Name + ": " + __exception.Message);
+                }
+                bool wantOpen = !__state;
+                try
+                {
+                    __instance.minimap_enabled = wantOpen;
+                    GameObject camGo = CtrlMinimapCameraField != null ? CtrlMinimapCameraField.GetValue(__instance) as GameObject : null;
+                    GameObject bgGo = CtrlMinimapBgField != null ? CtrlMinimapBgField.GetValue(__instance) as GameObject : null;
+                    GameObject mapGo = CtrlMinimapMapField != null ? CtrlMinimapMapField.GetValue(__instance) as GameObject : null;
+                    GameObject mtGo = CtrlMinimapMainTrainField != null ? CtrlMinimapMainTrainField.GetValue(__instance) as GameObject : null;
+                    if (camGo != null) camGo.SetActive(wantOpen);
+                    if (bgGo != null) bgGo.SetActive(wantOpen);
+                    if (mapGo != null) mapGo.SetActive(wantOpen);
+                    if (mtGo != null) mtGo.SetActive(wantOpen);
+                }
+                catch { }
+            }
+
+            if (manager != null && manager.IsConnected && !IsGamePaused(__instance))
+            {
+                Time.timeScale = 1f;
+                AudioListener.pause = false;
+            }
+            return null;
+        }
 
         [HarmonyPostfix]
         [HarmonyPatch(typeof(controls), "minimap")]
         private static void MinimapPostfix(controls __instance)
         {
             KeepUnpausedIfConnected(__instance, __instance != null && __instance.minimap_enabled);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(controls), "messages")]
+        private static void MessagesPostfix(controls __instance)
+        {
+            KeepUnpausedIfConnected(__instance, true);
         }
 
         [HarmonyPostfix]
@@ -201,6 +319,31 @@ namespace ElectricTrainsLan.Game
             AudioListener.pause = false;
         }
 
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(controls), "quick_restart")]
+        private static bool QuickRestartPrefix()
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected) return true;
+            if (manager.Mode == LanManager.LanMode.Client)
+            {
+                manager.RequestClientRestart();
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(controls), "quick_restart")]
+        private static void QuickRestartPostfix()
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Host)
+            {
+                manager.NotifyHostQuickRestart();
+            }
+        }
+
         // ------------------------------------------------------------------ Switch sync
 
         [HarmonyPostfix]
@@ -214,6 +357,148 @@ namespace ElectricTrainsLan.Game
             {
                 manager.NotifyLocalSwitchChanged(pa.switch_num);
             }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(FreeTrain), "Hide_Train")]
+        private static void FreeTrainHideTrainPostfix(FreeTrain __instance)
+        {
+            if (__instance == null) return;
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected) return;
+            PathAnalizer pa = PathAnalizer.PA;
+            if (pa != null)
+            {
+                LanManager.ClearTrainIdFromPathAnalizer(pa, __instance.train_id);
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(FreeTrain), "Hide_Train_After_Collision")]
+        private static void FreeTrainHideAfterCollisionPostfix(FreeTrain __instance, ref System.Collections.IEnumerator __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.ShouldKeepCollidedFreeTrain(__instance))
+            {
+                // Keep real crashed trains on the tracks in multiplayer until recovered by
+                // crane or explicitly removed. Untracked scene/network duplicates still use
+                // the vanilla hide coroutine so they do not linger next to the real train.
+                __result = EmptyCoroutine();
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(controls), "RemoveFreetrainFromMap")]
+        private static void RemoveFreetrainFromMapPrefix(controls __instance)
+        {
+            if (__instance == null) return;
+            FreeTrain ft = CtrlFreeTrainTempField != null ? (CtrlFreeTrainTempField.GetValue(__instance) as FreeTrain) : null;
+            if (ft != null)
+            {
+                LanManager manager = LanManager.Instance;
+                if (manager != null && manager.IsConnected)
+                {
+                    manager.NotifyFreeTrainRemovedFromMap(ft);
+                }
+                if (ft.train_collided) ft.train_collided = false;
+                ft.repair_train_running = false;
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(controls), "show_wagon_target")]
+        private static void ShowWagonTargetPostfix(controls __instance, bool this_train)
+        {
+            if (__instance == null || this_train) return;
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected) return;
+
+            FreeTrain ft = CtrlFreeTrainTempField != null ? (CtrlFreeTrainTempField.GetValue(__instance) as FreeTrain) : null;
+            if (ft == null) return;
+            bool isFreeplay = CtrlFreeplayField != null && (bool)CtrlFreeplayField.GetValue(__instance);
+            if (!__instance.free_hunt_mode && !isFreeplay && !ft.train_collided) return;
+
+            Component btn3 = CtrlMinimapBtn3Field != null ? (CtrlMinimapBtn3Field.GetValue(__instance) as Component) : null;
+            Component txt3 = CtrlMinimapTxt3Field != null ? (CtrlMinimapTxt3Field.GetValue(__instance) as Component) : null;
+            if (btn3 != null && !btn3.gameObject.activeSelf)
+            {
+                if (txt3 != null && LocalDictionary.dictionary != null && LocalDictionary.dictionary.ContainsKey("removefrommap"))
+                {
+                    PropertyInfo textProp = txt3.GetType().GetProperty("text");
+                    if (textProp != null) textProp.SetValue(txt3, LocalDictionary.dictionary["removefrommap"], null);
+                }
+                PropertyInfo onClickProp = btn3.GetType().GetProperty("onClick");
+                object onClick = onClickProp != null ? onClickProp.GetValue(btn3, null) : null;
+                if (onClick != null)
+                {
+                    MethodInfo removeAll = onClick.GetType().GetMethod("RemoveAllListeners");
+                    MethodInfo addListener = onClick.GetType().GetMethod("AddListener");
+                    if (removeAll != null) removeAll.Invoke(onClick, null);
+                    if (addListener != null)
+                    {
+                        System.Type actionType = addListener.GetParameters()[0].ParameterType;
+                        MethodInfo removeMethod = AccessTools.Method(typeof(controls), "RemoveFreetrainFromMap");
+                        if (removeMethod != null)
+                        {
+                            System.Delegate del = System.Delegate.CreateDelegate(actionType, __instance, removeMethod);
+                            addListener.Invoke(onClick, new object[] { del });
+                        }
+                    }
+                }
+                btn3.gameObject.SetActive(true);
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrackDamage), "GenerateRandomTrackDamage")]
+        private static void GenerateRandomTrackDamagePostfix(ref System.Collections.IEnumerator __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
+            {
+                __result = EmptyCoroutine();
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrackRoughness), "GenerateRandomTrackRoughness")]
+        private static void GenerateRandomTrackRoughnessPostfix(ref System.Collections.IEnumerator __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
+            {
+                __result = EmptyCoroutine();
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(Snowdrifts), "RandomSnowdriftsGenerator")]
+        private static void RandomSnowdriftsGeneratorPostfix(ref System.Collections.IEnumerator __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
+            {
+                __result = EmptyCoroutine();
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(RailDirtGenerator), "RandomRaildirtGenerator")]
+        private static void RandomRaildirtGeneratorPostfix(ref System.Collections.IEnumerator __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
+            {
+                __result = EmptyCoroutine();
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(controls), "SetRandomPositionsOfFreetrains")]
+        private static bool SetRandomPositionsOfFreetrainsPrefix()
+        {
+            LanManager manager = LanManager.Instance;
+            return manager == null || !manager.IsConnected || manager.Mode != LanManager.LanMode.Client;
         }
 
         // ------------------------------------------------------------------ Remote train switching
@@ -240,19 +525,67 @@ namespace ElectricTrainsLan.Game
             RaycastHit hit = (RaycastHit)HitField.GetValue(instance);
             if (hit.rigidbody == null) return true;
 
-            GhostWagonRef ghostRef = hit.rigidbody.GetComponent<GhostWagonRef>();
-            if (ghostRef == null) return true;
+            float ctrlRepairMode = CtrlRepairModeField != null ? (float)CtrlRepairModeField.GetValue(instance) : 0f;
+            float trainRepairMode = instance.train != null ? instance.train.repair_mode : 0f;
+            bool craneReady = instance.train != null && !instance.train.train_collided && !instance.minimap_enabled &&
+                !instance.track_repair_in_progress && !instance.recovery_in_progress() &&
+                LanManager.HasRepairWagon(instance.train) && Mathf.Max(ctrlRepairMode, trainRepairMode) > 0.95f;
 
-            if (ghostRef.Owner != null && ghostRef.Owner.Collided &&
-                instance.train != null && !instance.train.train_collided && !instance.minimap_enabled &&
-                !instance.track_repair_in_progress && !instance.recovery_in_progress())
+            GhostWagonRef ghostRef = hit.rigidbody.GetComponent<GhostWagonRef>();
+            if (ghostRef == null)
             {
-                float repairMode = CtrlRepairModeField != null ? (float)CtrlRepairModeField.GetValue(instance) : 0f;
-                if (repairMode > 0.999f)
+                TrainCollisionMain tc = hit.rigidbody.GetComponent<TrainCollisionMain>();
+                if (tc != null && craneReady)
                 {
-                    manager.TryRecoverGhostWithCrane(ghostRef.PlayerId, ghostRef.TrainSlot);
+                    if (tc.collision_type == 2 && tc.dt != null && tc.dt.train_collided)
+                    {
+                        manager.TryRecoverAiWithCrane(tc.dt.name, hit.point);
+                        return false;
+                    }
+                    if (tc.collision_type == 1 && tc.ftcur != null && tc.ftcur.train_collided)
+                    {
+                        manager.TryRecoverLocalFreeTrainWithCrane(tc.ftcur, hit.point);
+                        return false;
+                    }
+                }
+
+                // Allow deleting crashed FreeTrains / AI trains on minimap even via short click (or non-free_hunt_mode)
+                if (tc != null && instance.minimap_enabled && allowSwitch)
+                {
+                    if (tc.collision_type == 1 && tc.ftcur != null && tc.ftcur.train_collided)
+                    {
+                        if (CtrlClickedWagonField != null && CtrlShowWagonTargetMethod != null)
+                        {
+                            CtrlClickedWagonField.SetValue(instance, tc);
+                            CtrlShowWagonTargetMethod.Invoke(instance, new object[] { false });
+                            return false;
+                        }
+                    }
+                    if (tc.collision_type == 2 && tc.dt != null && tc.dt.train_collided)
+                    {
+                        manager.TryPromptDeleteAi(instance, tc.dt);
+                        return false;
+                    }
+                }
+                if (tc != null && !allowSwitch && tc.collision_type == 2 && tc.dt != null && manager.Mode == LanManager.LanMode.Client)
+                {
+                    manager.TryPromptDeleteAi(instance, tc.dt);
                     return false;
                 }
+                return true;
+            }
+
+            if (ghostRef.Owner != null && ghostRef.Owner.Collided && craneReady)
+            {
+                manager.TryRecoverGhostWithCrane(ghostRef.PlayerId, ghostRef.TrainSlot, hit.point);
+                return false;
+            }
+
+            if (ghostRef.Owner != null && ghostRef.Owner.Collided &&
+                (!allowSwitch || (instance.minimap_enabled && ghostRef.TrainSlot >= 1)))
+            {
+                manager.TryPromptDeleteCrashedGhost(instance, ghostRef.PlayerId, ghostRef.TrainSlot);
+                return false;
             }
 
             if (allowSwitch && ghostRef.TrainSlot >= 1)
@@ -268,7 +601,8 @@ namespace ElectricTrainsLan.Game
         [HarmonyPatch(typeof(DummyTrain), "Awake")]
         private static bool DummyAwakePrefix(DummyTrain __instance)
         {
-            return __instance == null || __instance.GetComponent<LanAiPuppet>() == null;
+            if (__instance != null && __instance.GetComponent<LanAiPuppet>() != null) return false;
+            return true;
         }
 
         [HarmonyPrefix]
@@ -276,6 +610,19 @@ namespace ElectricTrainsLan.Game
         private static bool DummyStartPrefix(DummyTrain __instance)
         {
             return __instance == null || __instance.GetComponent<LanAiPuppet>() == null;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(DummyTrain), "Start")]
+        private static void DummyStartPostfix(DummyTrain __instance)
+        {
+            if (__instance == null || __instance.GetComponent<LanAiPuppet>() != null) return;
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
+            {
+                __instance.StopAllCoroutines();
+                __instance.CancelInvoke();
+            }
         }
 
         [HarmonyPrefix]
@@ -359,10 +706,32 @@ namespace ElectricTrainsLan.Game
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(DummyTrain), "FixedUpdate")]
-        private static bool DummyFixedUpdatePrefix()
+        private static bool DummyFixedUpdatePrefix(DummyTrain __instance)
         {
             LanManager manager = LanManager.Instance;
-            return manager == null || manager.Mode != LanManager.LanMode.Client;
+            if (manager == null) return true;
+            if (manager.Mode == LanManager.LanMode.Client) return false;
+
+            if (manager.Mode == LanManager.LanMode.Host && __instance != null && __instance.enabled && !__instance.train_hidden)
+            {
+                float limit = 1440000f;
+                if (DummyDistToMainField != null)
+                {
+                    object val = DummyDistToMainField.GetValue(__instance);
+                    if (val is float) limit = Mathf.Max(limit, (float)val);
+                }
+                bool nearAny = __instance.near_main_status ||
+                    (manager.Ghosts != null && manager.Ghosts.HasAnyPlayerNear(__instance.pos, limit));
+                if (nearAny)
+                {
+                    __instance.near_main_status = true;
+                    if (DummyCurMultField != null) DummyCurMultField.SetValue(__instance, 1);
+                    if (DummyDeltaTimeField != null) DummyDeltaTimeField.SetValue(__instance, Time.fixedDeltaTime);
+                    BoxCollider col = DummyColliderField != null ? (DummyColliderField.GetValue(__instance) as BoxCollider) : null;
+                    if (col != null && !__instance.train_collided && !col.enabled) col.enabled = true;
+                }
+            }
+            return true;
         }
 
         [HarmonyPostfix]
@@ -373,31 +742,74 @@ namespace ElectricTrainsLan.Game
             if (manager == null || manager.Mode != LanManager.LanMode.Host) return;
             if (__instance == null || !__instance.enabled || __instance.train_hidden) return;
 
-            bool nearAny = __instance.near_main_status;
-            if (!nearAny && manager.Ghosts != null)
+            float limit = 1440000f;
+            if (DummyDistToMainField != null)
             {
-                float limit = 1440000f;
-                if (DummyDistToMainField != null)
-                {
-                    object val = DummyDistToMainField.GetValue(__instance);
-                    if (val is float) limit = (float)val;
-                }
-                nearAny = manager.Ghosts.HasAnyPlayerNear(__instance.pos, limit);
+                object val = DummyDistToMainField.GetValue(__instance);
+                if (val is float) limit = Mathf.Max(limit, (float)val);
             }
 
-            if (nearAny)
+            controls ctrl = controls.CTRL;
+            bool nearHost = ctrl != null && ctrl.train != null &&
+                (ctrl.train.pos - __instance.pos).sqrMagnitude <= limit + ctrl.train.lenghtSqr;
+            bool nearClient = manager.Ghosts != null && manager.Ghosts.HasAnyPlayerNear(__instance.pos, limit);
+
+            if (nearHost || nearClient)
             {
+                __instance.near_main_status = true;
                 if (DummyCurMultField != null) DummyCurMultField.SetValue(__instance, 1);
                 if (DummyDeltaTimeField != null) DummyDeltaTimeField.SetValue(__instance, Time.fixedDeltaTime);
+                BoxCollider col = DummyColliderField != null ? (DummyColliderField.GetValue(__instance) as BoxCollider) : null;
+                if (col != null && !__instance.train_collided && !col.enabled) col.enabled = true;
+            }
+            if (nearHost && __instance.wagon_parent != null)
+            {
+                int count = Mathf.Min(__instance.Real_wagon_count, __instance.wagon_parent.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    if (__instance.wagon_parent[i] != null && !__instance.wagon_parent[i].activeSelf)
+                    {
+                        __instance.wagon_parent[i].SetActive(true);
+                    }
+                }
             }
         }
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(DummyTrain), "Hide_Train")]
-        private static bool DummyHideTrainPrefix()
+        private static bool DummyHideTrainPrefix(DummyTrain __instance)
         {
             LanManager manager = LanManager.Instance;
-            return manager == null || manager.Mode != LanManager.LanMode.Client;
+            if (manager == null || !manager.IsConnected) return true;
+            if (manager.Mode == LanManager.LanMode.Client)
+            {
+                if (__instance != null)
+                {
+                    manager.RequestRemoveAiFromMap(__instance);
+                }
+                return false;
+            }
+            if (__instance != null)
+            {
+                // Vanilla DummyTrain.Hide_Train() refuses to delete crashed AI trains; clear flags so deletion succeeds.
+                if (__instance.train_collided) __instance.train_collided = false;
+                if (DtRepairRunningField != null)
+                {
+                    try { DtRepairRunningField.SetValue(__instance, false); } catch { }
+                }
+            }
+            return true;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(DummyTrain), "Hide_Train")]
+        private static void DummyHideTrainPostfix()
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Host)
+            {
+                manager.NotifyHostAiChanged();
+            }
         }
 
         [HarmonyPrefix]
@@ -477,12 +889,23 @@ namespace ElectricTrainsLan.Game
 
                 if (tc.collision_type == 0 || tc.collision_type == 1)
                 {
-                    // Ignore low-speed / spawn overlap impulses against ghost BoxColliders so added wagons & switched trains don't derail.
-                    if (ghostRef.Owner.CurrentSpeed <= 4.5f && localSpeed <= 4.5f)
+                    // During train switch / transfer / recovery grace window, don't derail from transient overlap.
+                    if (Time.realtimeSinceStartup < manager.GhostCollisionGraceUntil &&
+                        ghostRef.Owner.CurrentSpeed <= 3.5f && localSpeed <= 3.5f)
                     {
                         return false;
                     }
-                    if (ghostRef.Owner.CurrentSpeed > 4.5f && relApproach > 4.5f)
+                    // Crashed ghosts keep solid raycastable colliders for crane recovery; don't derail slow cranes approaching them.
+                    if (ghostRef.Owner.Collided && localSpeed <= 3.5f)
+                    {
+                        return false;
+                    }
+                    // Ignore very low-speed / coupling bumps (< 2.0 m/s), derail immediately above that.
+                    if (ghostRef.Owner.CurrentSpeed <= 2.0f && localSpeed <= 2.0f)
+                    {
+                        return false;
+                    }
+                    if ((ghostRef.Owner.CurrentSpeed > 2.0f || localSpeed > 2.0f) && relApproach > 2.0f)
                     {
                         ForceDerailLocalWagon(tc, col);
                     }

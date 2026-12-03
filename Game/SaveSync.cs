@@ -208,6 +208,8 @@ namespace ElectricTrainsLan.Game
                     DataSettings.DS.SetWagonCount(data.Max_wagon_count);
                 }
 
+                dpm.transform.SetParent(null, false);
+                linkObject.transform.SetParent(null, false);
                 UnityEngine.Object.DontDestroyOnLoad(dpm.gameObject);
                 UnityEngine.Object.DontDestroyOnLoad(linkObject);
 
@@ -229,6 +231,8 @@ namespace ElectricTrainsLan.Game
                     data.level == "fp_level_7" && data.version < 0.907f;
 
                 level = data.level;
+                Time.timeScale = 1f;
+                AudioListener.pause = false;
                 SceneManager.LoadScene(data.level);
                 return true;
             }

@@ -21,6 +21,7 @@ namespace ElectricTrainsLan
         private const int ActionJoin = 2;
         private const int ActionStop = 3;
         private const int ActionChat = 4;
+        private const int ActionToggleAccess = 5;
 
         private string nameField = "Player";
         private string addressField = "127.0.0.1";
@@ -102,6 +103,14 @@ namespace ElectricTrainsLan
             addressField = manager.JoinAddress;
             portField = manager.Port.ToString();
             localAddresses = BuildLocalAddressList();
+        }
+
+        public void CloseOverlay()
+        {
+            if (!OverlayOpen) return;
+            OverlayOpen = false;
+            RestoreGameInput();
+            RestoreCursor();
         }
 
         private void ToggleOverlay()
@@ -190,6 +199,11 @@ namespace ElectricTrainsLan
                         manager.SendChat(pendingChat);
                     }
                     pendingChat = null;
+                    break;
+                }
+                case ActionToggleAccess:
+                {
+                    manager.ToggleLocalTrainAccess();
                     break;
                 }
             }
@@ -342,12 +356,21 @@ namespace ElectricTrainsLan
                 string ping = player.PingMs >= 0 ? (player.PingMs + " мс") : "—";
                 string tags = player.IsHost ? " [хост]" : "";
                 if (!player.Ready) tags += " [загрузка]";
+                if (!player.AccessOpen) tags += " [доступ закрыт]";
                 if (player.Id == manager.LocalPlayerId) tags += " [вы]";
 
                 GUILayout.Label(player.Name + tags + "    " + ping, labelStyle);
             }
 
             GUILayout.Space(8f);
+            string accessLabel = manager.LocalAccessOpen
+                ? "Доступ к поезду: Открыт (Open Train)"
+                : "Доступ к поезду: Закрыт (Close Train)";
+            if (GUILayout.Button(accessLabel, GUILayout.Height(28f)))
+            {
+                pendingAction = ActionToggleAccess;
+            }
+            GUILayout.Space(4f);
             if (GUILayout.Button("Отключиться", GUILayout.Height(30f)))
             {
                 pendingAction = ActionStop;

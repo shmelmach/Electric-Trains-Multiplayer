@@ -20,10 +20,162 @@ namespace ElectricTrainsLan.Game
         private GUIStyle nameStyle;
         private GUIStyle shadowStyle;
         private static readonly MaterialPropertyBlock SharedPropBlock = new MaterialPropertyBlock();
+        private readonly Dictionary<int, int> ghostTrackPointHints = new Dictionary<int, int>();
+        private float nextBlockOccupyAt;
+
+        public static int FindNearestTrackPoint(PathAnalizer pa, Vector3 pos, int hint)
+        {
+            if (pa == null || pa.points == null || pa.points.Length == 0) return -1;
+            Vector3[] pts = pa.points;
+            int len = pts.Length;
+
+            if (hint >= 0 && hint < len)
+            {
+                int start = Mathf.Max(0, hint - 30);
+                int end = Mathf.Min(len - 1, hint + 30);
+                int bestLocal = -1;
+                float bestLocalSq = 900f; // 30m
+                for (int i = start; i <= end; i++)
+                {
+                    float sq = (pts[i] - pos).sqrMagnitude;
+                    if (sq < bestLocalSq)
+                    {
+                        bestLocalSq = sq;
+                        bestLocal = i;
+                    }
+                }
+                if (bestLocal >= 0) return bestLocal;
+            }
+
+            int best = -1;
+            float bestSq = float.MaxValue;
+            for (int i = 0; i < len; i++)
+            {
+                float sq = (pts[i] - pos).sqrMagnitude;
+                if (sq < bestSq)
+                {
+                    bestSq = sq;
+                    best = i;
+                }
+            }
+            return bestSq <= 400f ? best : -1;
+        }
+
+        public static void ClearVirtualTrainBlocks(int trainId)
+        {
+            PathAnalizer pa = PathAnalizer.PA;
+            if (pa == null) return;
+            if (pa.blocks != null)
+            {
+                for (int i = 0; i < pa.blocks.Length; i++)
+                {
+                    if (pa.blocks[i] == trainId) pa.blocks[i] = -1;
+                }
+            }
+            if (pa.blocks_reserve != null)
+            {
+                for (int i = 0; i < pa.blocks_reserve.Length; i++)
+                {
+                    if (pa.blocks_reserve[i] == trainId) pa.blocks_reserve[i] = -1;
+                }
+            }
+            if (pa.paths != null)
+            {
+                for (int i = 0; i < pa.paths.Length; i++)
+                {
+                    if (pa.paths[i] == trainId) pa.paths[i] = -1;
+                }
+            }
+            if (pa.paths_reserve != null)
+            {
+                for (int i = 0; i < pa.paths_reserve.Length; i++)
+                {
+                    if (pa.paths_reserve[i] == trainId) pa.paths_reserve[i] = -1;
+                }
+            }
+        }
+
+        public void UpdateHostBlockOccupation()
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now < nextBlockOccupyAt) return;
+            nextBlockOccupyAt = now + 0.2f;
+
+            PathAnalizer pa = PathAnalizer.PA;
+            if (pa == null || pa.points == null || pa.points.Length == 0) return;
+
+            foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
+            {
+                GhostTrain g = kv.Value;
+                if (g == null || !g.IsAlive) continue;
+                Vector3 headPos;
+                Quaternion headRot;
+                if (!g.TryGetHeadTransform(out headPos, out headRot)) continue;
+
+                int virtualId = 20000 + g.PlayerId * 100 + g.TrainSlot;
+                OccupyPointForGhost(pa, virtualId, headPos, 0);
+
+                Vector3 tailPos;
+                Quaternion tailRot;
+                if (g.WagonCount > 1 && g.TryGetWagonTransform(g.WagonCount - 1, out tailPos, out tailRot))
+                {
+                    OccupyPointForGhost(pa, virtualId, tailPos, 1);
+                    if (g.WagonCount > 3)
+                    {
+                        Vector3 midPos;
+                        Quaternion midRot;
+                        if (g.TryGetWagonTransform(g.WagonCount / 2, out midPos, out midRot))
+                        {
+                            OccupyPointForGhost(pa, virtualId, midPos, 2);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void OccupyPointForGhost(PathAnalizer pa, int virtualId, Vector3 pos, int subSlot)
+        {
+            int key = virtualId * 4 + subSlot;
+            int hint;
+            if (!ghostTrackPointHints.TryGetValue(key, out hint)) hint = -1;
+            int cur = FindNearestTrackPoint(pa, pos, hint);
+            if (cur < 0) return;
+
+            if (hint >= 0 && hint != cur && pa.points_block != null &&
+                hint < pa.points_block.Length && cur < pa.points_block.Length &&
+                pa.points_block[hint] != pa.points_block[cur])
+            {
+                try { pa.deoccupy(hint, virtualId); } catch { }
+            }
+            ghostTrackPointHints[key] = cur;
+            try { pa.occupy(cur, virtualId); } catch { }
+        }
 
         public bool TryGetGhost(int playerId, byte slot, out GhostTrain ghost)
         {
             return ghosts.TryGetValue(playerId * 1000 + slot, out ghost) && ghost != null && ghost.IsAlive;
+        }
+
+        /// <summary>
+        /// Adds the world positions of every ghost wagon (all players and all slots,
+        /// including parked/added trains) within range of the given point.
+        /// </summary>
+        public void CollectWagonPositions(List<Vector3> positions, Vector3 origin, float maxSqrDist)
+        {
+            if (positions == null) return;
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost == null || !ghost.IsAlive) continue;
+                int count = ghost.WagonCount;
+                for (int i = 0; i < count; i++)
+                {
+                    Vector3 pos;
+                    Quaternion rot;
+                    if (!ghost.TryGetWagonTransform(i, out pos, out rot)) continue;
+                    if (maxSqrDist > 0f && (pos - origin).sqrMagnitude > maxSqrDist) continue;
+                    positions.Add(pos);
+                }
+            }
         }
 
         public bool HasAnyPlayerNear(Vector3 pos, float maxSqrDist)
@@ -102,9 +254,7 @@ namespace ElectricTrainsLan.Game
             {
                 GhostTrain g = kv.Value;
                 if (g == null || g.PlayerId != playerId) continue;
-                // Only clean up parked MainTrain slots (1..15) after a switch before RemoveSlot arrives.
-                // Never auto-delete TrainSlot >= 16 (spawned/regular wagons, uncoupled FreeTrains, depot trains).
-                if (g.TrainSlot < 1 || g.TrainSlot > 15) continue;
+                if (g.TrainSlot < 1) continue;
                 if (g.WagonCount != wagonCount) continue;
                 if (!string.IsNullOrEmpty(trainName) && !string.IsNullOrEmpty(g.CurrentTrainName) &&
                     !string.Equals(g.CurrentTrainName, trainName, System.StringComparison.Ordinal))
@@ -144,12 +294,20 @@ namespace ElectricTrainsLan.Game
             GhostTrain ghost;
             if (ghosts.TryGetValue(key, out ghost))
             {
-                if (ghost != null) ghost.Dispose();
+                if (ghost != null)
+                {
+                    ClearVirtualTrainBlocks(20000 + playerId * 100 + trainSlot);
+                    ghost.Dispose();
+                }
                 ghosts.Remove(key);
             }
             if (trainSlot == 0)
             {
                 DestroyMapMarker(playerId);
+            }
+            else
+            {
+                DestroyMapMarker(100000 + playerId * 1000 + trainSlot);
             }
         }
 
@@ -160,6 +318,7 @@ namespace ElectricTrainsLan.Game
             {
                 if (kv.Value != null && kv.Value.PlayerId == playerId)
                 {
+                    ClearVirtualTrainBlocks(20000 + kv.Value.PlayerId * 100 + kv.Value.TrainSlot);
                     kv.Value.Dispose();
                     toRemove.Add(kv.Key);
                 }
@@ -175,9 +334,15 @@ namespace ElectricTrainsLan.Game
         {
             foreach (GhostTrain ghost in ghosts.Values)
             {
-                if (ghost != null) ghost.Dispose();
+                if (ghost != null)
+                {
+                    ClearVirtualTrainBlocks(20000 + ghost.PlayerId * 100 + ghost.TrainSlot);
+                    ghost.Dispose();
+                }
             }
             ghosts.Clear();
+            ghostTrackPointHints.Clear();
+            nextBlockOccupyAt = 0f;
 
             foreach (GameObject marker in mapMarkers.Values)
             {
@@ -221,7 +386,7 @@ namespace ElectricTrainsLan.Game
             }
             if (cachedMainMarker == null) return;
 
-            HashSet<int> activePlayers = new HashSet<int>();
+            HashSet<int> activeMarkers = new HashSet<int>();
             foreach (GhostTrain ghost in ghosts.Values)
             {
                 if (ghost == null || !ghost.IsAlive || ghost.TrainSlot != 0) continue;
@@ -230,10 +395,12 @@ namespace ElectricTrainsLan.Game
                 Quaternion headRot;
                 if (!ghost.TryGetHeadTransform(out headPos, out headRot)) continue;
 
-                activePlayers.Add(ghost.PlayerId);
-                GameObject marker = GetOrCreateMapMarker(ghost.PlayerId, cachedMainMarker);
+                int markerKey = ghost.PlayerId;
+                activeMarkers.Add(markerKey);
+                GameObject marker = GetOrCreateMapMarker(markerKey, cachedMainMarker);
                 if (marker == null) continue;
 
+                TintMapMarker(marker, new Color(0.15f, 0.9f, 1f, 1f));
                 marker.transform.position = new Vector3(headPos.x, headPos.y + 40.5f, headPos.z);
                 marker.transform.rotation = headRot;
                 marker.transform.localScale = cachedMainMarker.transform.localScale;
@@ -242,7 +409,7 @@ namespace ElectricTrainsLan.Game
 
             foreach (KeyValuePair<int, GameObject> kv in mapMarkers)
             {
-                if (!activePlayers.Contains(kv.Key) && kv.Value != null && kv.Value.activeSelf)
+                if (!activeMarkers.Contains(kv.Key) && kv.Value != null && kv.Value.activeSelf)
                 {
                     kv.Value.SetActive(false);
                 }

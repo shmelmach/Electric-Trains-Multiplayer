@@ -13,6 +13,7 @@ namespace ElectricTrainsLan.Game
     /// </summary>
     public class PlayerSnapshot
     {
+        public uint NetworkId;
         public int PlayerId;
         public byte TrainSlot;
         public float SenderTime;
@@ -23,6 +24,15 @@ namespace ElectricTrainsLan.Game
         public bool Collided;
         public bool Reversed;
         public bool Switchable;
+        public bool AccessOpen = true;
+        public float RepairMode;
+        public byte RepairType;
+        public bool RailCleanerActive;
+        public bool GrinderActive;
+        public bool SnowplowActive;
+        public float TrackRepairAnim;
+        public float TrackReloadAnim = 1f;
+        public float SnowplowAnim;
         public float DoorAnim;
         public sbyte StationSide;
         public string TrainName = "";
@@ -46,6 +56,8 @@ namespace ElectricTrainsLan.Game
         public string SourceName = "";
         public int TextureVersion;
         public int BornWagonCount;
+        public string[] WagonSourceNames;
+        public int[] WagonTextureVersions;
         public int Cur;
         public int Increment;
         public Vector3 Pos;
