@@ -84,6 +84,16 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(controls), "currentTarget");
         private static readonly MethodInfo CtrlSetTargetToNoneMethod =
             AccessTools.Method(typeof(controls), "set_target_to_none");
+        private static readonly FieldInfo CtrlFreeDistanceField =
+            AccessTools.Field(typeof(controls), "freeDistance");
+        private static readonly FieldInfo CtrlAddedTrainGoField =
+            AccessTools.Field(typeof(controls), "addedTrainFromJSONGameobject");
+        private static readonly FieldInfo CtrlAddTrainBtnField =
+            AccessTools.Field(typeof(controls), "add_train_btn");
+        private static readonly MethodInfo CtrlCheckRayMethod =
+            AccessTools.Method(typeof(controls), "CheckPathFreeDistanceByRay");
+        private static readonly FieldInfo CtrlPathAnalizerField =
+            AccessTools.Field(typeof(controls), "pathanalizer");
         private static readonly HashSet<MainTrain> ActivatedBeforeStart = new HashSet<MainTrain>();
 
         internal static bool IsGamePaused(controls instance)
@@ -298,10 +308,252 @@ namespace ElectricTrainsLan.Game
         }
 
         [HarmonyPostfix]
+        [HarmonyPatch(typeof(controls), "CheckPathFreeDistanceByRay")]
+        private static void CheckPathFreeDistanceByRayPostfix(controls __instance, ref float __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected || __instance == null || __instance.train == null) return;
+            float ghostDist = manager.GetNearestGhostTrackDistance(__instance.train);
+            if (ghostDist < __result)
+            {
+                __result = ghostDist;
+            }
+        }
+
+        private static float RefreshAddTrainFreeDistance(controls ctrl)
+        {
+            if (ctrl == null || ctrl.train == null) return 0f;
+            float dist = CtrlFreeDistanceField != null ? (float)CtrlFreeDistanceField.GetValue(ctrl) : 0f;
+            PathAnalizer pa = CtrlPathAnalizerField != null
+                ? (CtrlPathAnalizerField.GetValue(ctrl) as PathAnalizer)
+                : PathAnalizer.PA;
+            if (pa == null) pa = PathAnalizer.PA;
+            if (pa != null && pa.points != null && ctrl.train.next_block_point >= 0 &&
+                ctrl.train.next_block_point < pa.points.Length && CtrlCheckRayMethod != null)
+            {
+                try
+                {
+                    float blockDist = Vector3.Distance(ctrl.train.pos, pa.points[ctrl.train.next_block_point]) - 1.5f;
+                    float rayHigh = (float)CtrlCheckRayMethod.Invoke(ctrl, new object[] { 3f });
+                    float rayLow = (float)CtrlCheckRayMethod.Invoke(ctrl, new object[] { 0.5f });
+                    dist = Mathf.Min(blockDist, Mathf.Min(rayHigh, rayLow)) - 8f;
+                    if (CtrlFreeDistanceField != null) CtrlFreeDistanceField.SetValue(ctrl, dist);
+                }
+                catch { }
+            }
+            return dist;
+        }
+
+        private static bool DoesPreviewFit(controls ctrl, GameObject previewGo)
+        {
+            if (ctrl == null || previewGo == null) return false;
+            FreeTrain ft = previewGo.GetComponent<FreeTrain>();
+            if (ft == null || ft.Real_wagon_count <= 0) return false;
+            float freeDist = RefreshAddTrainFreeDistance(ctrl);
+            float trainLen = 0f;
+            try { trainLen = ft.calculate_train_length(); } catch { }
+            return trainLen > 0.1f && freeDist > trainLen;
+        }
+
+        private static void SetAddTrainButtonInteractable(controls ctrl, bool interactable)
+        {
+            if (ctrl == null || CtrlAddTrainBtnField == null) return;
+            object btn = CtrlAddTrainBtnField.GetValue(ctrl);
+            if (btn == null) return;
+            PropertyInfo prop = btn.GetType().GetProperty("interactable");
+            if (prop != null) prop.SetValue(btn, interactable, null);
+        }
+
+        private static void SetPreviewTrainCollisionState(GameObject previewGo, bool solid)
+        {
+            if (previewGo == null) return;
+            FreeTrain ft = previewGo.GetComponent<FreeTrain>();
+            HashSet<Collider> badColliders = null;
+            if (solid && ft != null && ft.wagon_tc != null)
+            {
+                int tcCount = Mathf.Min(ft.Real_wagon_count, ft.wagon_tc.Length);
+                for (int i = 0; i < tcCount; i++)
+                {
+                    TrainCollisionMain tc = ft.wagon_tc[i];
+                    if (tc != null && tc.Bad_colliders != null)
+                    {
+                        if (badColliders == null) badColliders = new HashSet<Collider>();
+                        for (int b = 0; b < tc.Bad_colliders.Length; b++)
+                        {
+                            if (tc.Bad_colliders[b] != null) badColliders.Add(tc.Bad_colliders[b]);
+                        }
+                    }
+                }
+            }
+
+            Rigidbody[] bodies = previewGo.GetComponentsInChildren<Rigidbody>(true);
+            for (int i = 0; i < bodies.Length; i++)
+            {
+                if (bodies[i] == null) continue;
+                bodies[i].detectCollisions = solid;
+                if (!solid)
+                {
+                    bodies[i].velocity = Vector3.zero;
+                    bodies[i].angularVelocity = Vector3.zero;
+                }
+            }
+
+            Collider[] cols = previewGo.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < cols.Length; i++)
+            {
+                if (cols[i] == null || cols[i].isTrigger) continue;
+                bool keepDisabled = !solid || (badColliders != null && badColliders.Contains(cols[i]));
+                cols[i].enabled = !keepDisabled;
+            }
+        }
+
+        private static System.Collections.IEnumerator WrapAddTrainCoroutine(controls ctrl, System.Collections.IEnumerator inner)
+        {
+            if (inner == null) yield break;
+
+            bool firstStep = true;
+            while (true)
+            {
+                if (!firstStep && ctrl != null)
+                {
+                    RefreshAddTrainFreeDistance(ctrl);
+                }
+                bool hasNext = inner.MoveNext();
+                if (!hasNext) break;
+
+                GameObject preview = (ctrl != null && CtrlAddedTrainGoField != null)
+                    ? (CtrlAddedTrainGoField.GetValue(ctrl) as GameObject)
+                    : null;
+                if (preview != null)
+                {
+                    SetPreviewTrainCollisionState(preview, false);
+                }
+                firstStep = false;
+                yield return inner.Current;
+            }
+
+            if (ctrl != null && ctrl.AddTrainPanelActiveSelf() && CtrlAddedTrainGoField != null)
+            {
+                GameObject preview = CtrlAddedTrainGoField.GetValue(ctrl) as GameObject;
+                if (preview != null)
+                {
+                    SetPreviewTrainCollisionState(preview, false);
+                    FreeTrain ft = preview.GetComponent<FreeTrain>();
+                    if (ft != null)
+                    {
+                        ft.train_collided = false;
+                        if (ft.wagon_collided != null)
+                        {
+                            for (int i = 0; i < ft.Real_wagon_count && i < ft.wagon_collided.Length; i++)
+                            {
+                                ft.wagon_collided[i] = false;
+                                if (ft.wagon != null && i < ft.wagon.Length && ft.wagon[i] != null)
+                                {
+                                    ft.wagon[i].gameObject.SetActive(true);
+                                }
+                            }
+                        }
+                    }
+
+                    bool fits = DoesPreviewFit(ctrl, preview);
+                    if (!fits)
+                    {
+                        SetAddTrainButtonInteractable(ctrl, false);
+                        preview.SetActive(false);
+                    }
+                    else
+                    {
+                        if (!preview.activeSelf) preview.SetActive(true);
+                    }
+                }
+            }
+        }
+
+        [HarmonyPostfix]
         [HarmonyPatch(typeof(controls), "AddTrainPanel")]
         private static void AddTrainPanelPostfix(controls __instance)
         {
             KeepUnpausedIfConnected(__instance, __instance != null && __instance.AddTrainPanelActiveSelf());
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(controls), "Add_Train")]
+        private static void AddTrainCoroutinePostfix(controls __instance, ref System.Collections.IEnumerator __result)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected || __instance == null || __result == null) return;
+            __result = WrapAddTrainCoroutine(__instance, __result);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(controls), "AddTrainPaidTextureLoadSuccess")]
+        private static void AddTrainPaidTextureLoadSuccessPostfix(controls __instance)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected || __instance == null || !__instance.AddTrainPanelActiveSelf()) return;
+            GameObject preview = CtrlAddedTrainGoField != null ? (CtrlAddedTrainGoField.GetValue(__instance) as GameObject) : null;
+            if (preview != null && !DoesPreviewFit(__instance, preview))
+            {
+                SetAddTrainButtonInteractable(__instance, false);
+                preview.SetActive(false);
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(controls), "AddTrainButtonClick")]
+        private static bool AddTrainButtonClickPrefix(controls __instance)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected || __instance == null) return true;
+            GameObject preview = CtrlAddedTrainGoField != null ? (CtrlAddedTrainGoField.GetValue(__instance) as GameObject) : null;
+            if (preview != null && !DoesPreviewFit(__instance, preview))
+            {
+                SetAddTrainButtonInteractable(__instance, false);
+                preview.SetActive(false);
+                if (ScreenMessages.SM != null && LocalDictionary.dictionary != null &&
+                    LocalDictionary.dictionary.ContainsKey("message_notenoughspace"))
+                {
+                    ScreenMessages.SM.AddScreenMessage(LocalDictionary.dictionary["message_notenoughspace"], 1, 5f, true);
+                }
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(controls), "AddTrainSuccess")]
+        private static void AddTrainSuccessPrefix(controls __instance)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || !manager.IsConnected || __instance == null || CtrlAddedTrainGoField == null) return;
+            GameObject preview = CtrlAddedTrainGoField.GetValue(__instance) as GameObject;
+            if (preview == null) return;
+
+            if (!preview.activeSelf) preview.SetActive(true);
+            FreeTrain ft = preview.GetComponent<FreeTrain>();
+            if (ft != null)
+            {
+                ft.StopAllCoroutines();
+                ft.train_collided = false;
+                if (ft.wagon != null)
+                {
+                    int wCount = Mathf.Min(ft.Real_wagon_count, ft.wagon.Length);
+                    for (int i = 0; i < wCount; i++)
+                    {
+                        if (ft.wagon_collided != null && i < ft.wagon_collided.Length) ft.wagon_collided[i] = false;
+                        if (ft.wagon_tc != null && i < ft.wagon_tc.Length && ft.wagon_tc[i] != null) ft.wagon_tc[i].collided = false;
+                        if (ft.wagon[i] != null) ft.wagon[i].gameObject.SetActive(true);
+                    }
+                }
+                MainTrain mt = preview.GetComponent<MainTrain>();
+                if (mt != null)
+                {
+                    mt.train_collided = false;
+                    mt.train_disabled = false;
+                }
+                try { ft.setpos(); } catch { }
+            }
+            SetPreviewTrainCollisionState(preview, true);
         }
 
         [HarmonyPostfix]
@@ -878,47 +1130,88 @@ namespace ElectricTrainsLan.Game
             if (ghostRef != null && ghostRef.Owner != null)
             {
                 Rigidbody localRb = TcRbField != null ? (TcRbField.GetValue(tc) as Rigidbody) : tc.GetComponent<Rigidbody>();
-                Vector3 localVel = localRb != null ? localRb.velocity : Vector3.zero;
+                Vector3 rbVel = localRb != null ? localRb.velocity : Vector3.zero;
+                Vector3 splineVel = rbVel;
+                if (tc.collision_type == 0 && tc.mtcur != null && tc.mtcur.wagon_dir != null &&
+                    tc.index >= 0 && tc.index < tc.mtcur.wagon_dir.Length && tc.mtcur.speed > 0.01f)
+                {
+                    Vector3 dir = tc.mtcur.wagon_dir[tc.index];
+                    if (dir.sqrMagnitude > 0.0001f)
+                    {
+                        splineVel = dir.normalized * (tc.mtcur.speed * tc.mtcur.speed_sign);
+                    }
+                }
+                else if (tc.collision_type == 1 && tc.ftcur != null && tc.ftcur.wagon_dir != null &&
+                    tc.index >= 0 && tc.index < tc.ftcur.wagon_dir.Length && tc.ftcur.speed > 0.01f)
+                {
+                    Vector3 dir = tc.ftcur.wagon_dir[tc.index];
+                    if (dir.sqrMagnitude > 0.0001f)
+                    {
+                        splineVel = dir.normalized * tc.ftcur.speed;
+                    }
+                }
+
                 Vector3 ghostVel = ghostRef.Owner.GetWagonVelocity(ghostRef.WagonIndex);
                 Vector3 normal = col.contactCount > 0 ? col.GetContact(0).normal : (tc.transform.position - col.transform.position).normalized;
-                float relApproach = Mathf.Abs(Vector3.Dot(ghostVel - localVel, normal));
+                float signedClosing = Mathf.Max(
+                    Vector3.Dot(ghostVel - splineVel, normal),
+                    Vector3.Dot(ghostVel - rbVel, normal));
+                float relApproach = Mathf.Max(
+                    Mathf.Abs(Vector3.Dot(ghostVel - splineVel, normal)),
+                    Mathf.Abs(Vector3.Dot(ghostVel - rbVel, normal)));
 
-                float localSpeed = localVel.magnitude;
+                float localSpeed = rbVel.magnitude;
                 if (tc.collision_type == 0 && tc.mtcur != null) localSpeed = Mathf.Max(localSpeed, tc.mtcur.speed);
                 else if (tc.collision_type == 1 && tc.ftcur != null) localSpeed = Mathf.Max(localSpeed, tc.ftcur.speed);
 
                 if (tc.collision_type == 0 || tc.collision_type == 1)
                 {
+                    float maxSpeed = Mathf.Max(ghostRef.Owner.CurrentSpeed, localSpeed);
+
                     // During train switch / transfer / recovery grace window, don't derail from transient overlap.
-                    if (Time.realtimeSinceStartup < manager.GhostCollisionGraceUntil &&
-                        ghostRef.Owner.CurrentSpeed <= 3.5f && localSpeed <= 3.5f)
+                    if (Time.realtimeSinceStartup < manager.GhostCollisionGraceUntil && maxSpeed <= 4.5f)
                     {
                         return false;
                     }
                     // Crashed ghosts keep solid raycastable colliders for crane recovery; don't derail slow cranes approaching them.
-                    if (ghostRef.Owner.Collided && localSpeed <= 3.5f)
+                    if (ghostRef.Owner.Collided && localSpeed <= 4.5f)
                     {
                         return false;
                     }
-                    // Ignore very low-speed / coupling bumps (< 2.0 m/s), derail immediately above that.
-                    if (ghostRef.Owner.CurrentSpeed <= 2.0f && localSpeed <= 2.0f)
+                    // Separating or standing close with zero/negative closing velocity: never derail or block pulling away.
+                    if (signedClosing <= 0.05f)
                     {
                         return false;
                     }
-                    if ((ghostRef.Owner.CurrentSpeed > 2.0f || localSpeed > 2.0f) && relApproach > 2.0f)
+                    // Low-speed approach/bump (<= 4.5 m/s, ~16 km/h): halt spline creep cleanly at the bumper without derailing.
+                    if (maxSpeed <= 4.5f || signedClosing <= 4.5f)
                     {
-                        ForceDerailLocalWagon(tc, col);
+                        if (tc.collision_type == 0 && tc.mtcur != null)
+                        {
+                            tc.mtcur.speed = 0f;
+                            tc.mtcur.engine_force_mult = 0f;
+                        }
+                        if (tc.collision_type == 1 && tc.ftcur != null && tc.ftcur.speed > 0f)
+                        {
+                            tc.ftcur.speed = 0f;
+                        }
+                        if (localRb != null) localRb.velocity = Vector3.zero;
+                        return false;
                     }
+
+                    ForceDerailLocalWagon(tc, col);
+                    return true;
                 }
                 else if (tc.collision_type == 2 && tc.dt != null && manager.Mode == LanManager.LanMode.Host)
                 {
                     if ((ghostRef.Owner.CurrentSpeed > 4.5f || tc.dt.speed > 4.5f) &&
-                        (relApproach > 4.5f || (ghostVel - localVel).sqrMagnitude > 25f))
+                        (relApproach > 4.5f || (ghostVel - rbVel).sqrMagnitude > 25f))
                     {
                         tc.ForceCollideDummy();
                     }
+                    return true;
                 }
-                return true;
+                return false;
             }
 
             if (manager.Mode == LanManager.LanMode.Client && (tc.collision_type == 0 || tc.collision_type == 1))

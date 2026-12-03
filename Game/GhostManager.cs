@@ -21,6 +21,8 @@ namespace ElectricTrainsLan.Game
         private GUIStyle shadowStyle;
         private static readonly MaterialPropertyBlock SharedPropBlock = new MaterialPropertyBlock();
         private readonly Dictionary<int, int> ghostTrackPointHints = new Dictionary<int, int>();
+        private readonly List<Vector3> scanGhostCenters = new List<Vector3>();
+        private readonly List<float> scanGhostHalfLens = new List<float>();
         private float nextBlockOccupyAt;
 
         public static int FindNearestTrackPoint(PathAnalizer pa, Vector3 pos, int hint)
@@ -225,6 +227,19 @@ namespace ElectricTrainsLan.Game
             }
         }
 
+        public void SetPlayerAccessOpen(int playerId, bool accessOpen)
+        {
+            foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
+            {
+                GhostTrain g = kv.Value;
+                if (g == null || g.PlayerId != playerId) continue;
+                if (g.TrainSlot <= 15)
+                {
+                    g.SetAccessOpen(accessOpen);
+                }
+            }
+        }
+
         public void Apply(PlayerSnapshot snapshot, string playerName)
         {
             if (snapshot == null || snapshot.Wagons == null || snapshot.Wagons.Length == 0) return;
@@ -286,6 +301,109 @@ namespace ElectricTrainsLan.Game
             {
                 if (ghost != null) ghost.DisarmIfNear(local);
             }
+        }
+
+        public float GetNearestGhostDistanceAlongTrack(MainTrain local, PathAnalizer pa, float maxScanDist = 1000f)
+        {
+            if (local == null || pa == null || pa.points == null || pa.points.Length == 0 || ghosts.Count == 0)
+            {
+                return maxScanDist;
+            }
+
+            scanGhostCenters.Clear();
+            scanGhostHalfLens.Clear();
+            foreach (GhostTrain ghost in ghosts.Values)
+            {
+                if (ghost != null && ghost.IsAlive)
+                {
+                    ghost.CollectWagonWorldBounds(scanGhostCenters, scanGhostHalfLens);
+                }
+            }
+            int gCount = scanGhostCenters.Count;
+            if (gCount == 0) return maxScanDist;
+
+            float best = maxScanDist;
+            const float maxLatSq = 2.4f * 2.4f;
+
+            // 1. Straight-ahead ray check matching CheckPathFreeDistanceByRay orientation.
+            if (local.wagon_pos != null && local.wagon_pos_2 != null &&
+                local.wagon_pos.Length > 0 && local.wagon_pos_2.Length > 0)
+            {
+                Vector3 rayOrigin = local.wagon_pos[0];
+                Vector3 rayVec = local.wagon_pos[0] - local.wagon_pos_2[0];
+                float rayVecLen = rayVec.magnitude;
+                if (rayVecLen > 0.001f)
+                {
+                    Vector3 rayDir = rayVec / rayVecLen;
+                    float firstAxis = (local.first_axis_distance != null && local.first_axis_distance.Length > 0)
+                        ? local.first_axis_distance[0]
+                        : 0f;
+                    for (int g = 0; g < gCount; g++)
+                    {
+                        float halfLen = scanGhostHalfLens[g];
+                        Vector3 diff = scanGhostCenters[g] - rayOrigin;
+                        float proj = Vector3.Dot(diff, rayDir);
+                        if (proj < -halfLen || proj > maxScanDist + halfLen) continue;
+                        float latSq = (diff - rayDir * proj).sqrMagnitude;
+                        if (latSq <= maxLatSq)
+                        {
+                            float d = Mathf.Max(0f, proj - halfLen - firstAxis);
+                            if (d < best) best = d;
+                        }
+                    }
+                }
+            }
+
+            // 2. Spline-segment scan starting with [local.pos -> pa.points[local.cur]].
+            int cur = local.cur;
+            int inc = local.increment != 0 ? local.increment : 1;
+            Vector3 prevPt = local.pos;
+            float accum = 0f;
+
+            for (int step = 0; step < 400 && accum < maxScanDist; step++)
+            {
+                int targetPoint;
+                int nextInc;
+                if (step == 0 && cur >= 0 && cur < pa.points.Length)
+                {
+                    targetPoint = cur;
+                    nextInc = inc;
+                }
+                else
+                {
+                    pa.get_next_point(cur, inc, out targetPoint, out nextInc);
+                    if (targetPoint < 0 || targetPoint >= pa.points.Length || targetPoint == cur) break;
+                }
+
+                Vector3 pt = pa.points[targetPoint];
+                Vector3 seg = pt - prevPt;
+                float segLen = seg.magnitude;
+                if (segLen > 0.001f)
+                {
+                    Vector3 dir = seg / segLen;
+                    for (int g = 0; g < gCount; g++)
+                    {
+                        float halfLen = scanGhostHalfLens[g];
+                        Vector3 diff = scanGhostCenters[g] - prevPt;
+                        float proj = Vector3.Dot(diff, dir);
+                        if (proj < -halfLen || proj > segLen + halfLen) continue;
+                        float latSq = (diff - dir * proj).sqrMagnitude;
+                        if (latSq <= maxLatSq)
+                        {
+                            float d = accum + Mathf.Max(0f, proj - halfLen);
+                            if (d < best) best = d;
+                        }
+                    }
+                }
+
+                accum += segLen;
+                prevPt = pt;
+                cur = targetPoint;
+                inc = nextInc;
+                if (cur == local.next_block_point) break;
+            }
+
+            return best;
         }
 
         public void RemoveSlot(int playerId, byte trainSlot)

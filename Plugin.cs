@@ -88,14 +88,6 @@ namespace ElectricTrainsLan
 
         private static string SafeDefaultName()
         {
-            try
-            {
-                string name = Environment.UserName;
-                if (!string.IsNullOrEmpty(name)) return Protocol.SafeName(name);
-            }
-            catch
-            {
-            }
             return "Player";
         }
     }

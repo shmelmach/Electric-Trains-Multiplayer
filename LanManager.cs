@@ -512,6 +512,7 @@ namespace ElectricTrainsLan
             LocalAccessOpen = !LocalAccessOpen;
             LanPlayer self = FindPlayer(LocalPlayerId);
             if (self != null) self.AccessOpen = LocalAccessOpen;
+            if (ghosts != null) ghosts.SetPlayerAccessOpen(LocalPlayerId, LocalAccessOpen);
 
             if (IsConnected)
             {
@@ -1512,6 +1513,19 @@ namespace ElectricTrainsLan
             }
         }
 
+        private bool IsUserAddedFreeTrain(FreeTrain ft)
+        {
+            if (ft == null) return false;
+            controls ctrl = controls.CTRL;
+            Dictionary<string, FreeTrain> added = GetAddedTrains(ctrl);
+            if (added == null) return false;
+            foreach (FreeTrain entry in added.Values)
+            {
+                if (entry == ft) return true;
+            }
+            return false;
+        }
+
         private bool IsOwnedWagon(Rigidbody rb)
         {
             if (rb == null) return false;
@@ -1772,7 +1786,7 @@ namespace ElectricTrainsLan
                     ? (ft.wagon_tc[0].reversed_int == -1)
                     : ft.reversed,
                 Switchable = trainSlot >= 1 && IsFreeTrainSwitchable(ft),
-                AccessOpen = trainSlot == 0 ? LocalAccessOpen : true,
+                AccessOpen = (trainSlot <= 15 || IsUserAddedFreeTrain(ft)) ? LocalAccessOpen : true,
                 RepairMode = 0f,
                 RepairType = 0,
                 RailCleanerActive = false,
@@ -1851,7 +1865,7 @@ namespace ElectricTrainsLan
                     {
                         repairType = (byte)Mathf.Clamp(wtc.repair_type, 0, 255);
                     }
-                    if (train.track_repair_train && wtc.track_repair_wagon)
+                    if (wtc.track_repair_wagon)
                     {
                         if (TcStrelaAnimField != null)
                         {
@@ -1894,7 +1908,7 @@ namespace ElectricTrainsLan
                     ? (train.wagon_tc[0].reversed_int == -1)
                     : train.reversed,
                 Switchable = trainSlot >= 1 && !train.train_collided && train.speed <= 0.3f && !train.train_disabled,
-                AccessOpen = trainSlot == 0 ? LocalAccessOpen : true,
+                AccessOpen = trainSlot <= 15 ? LocalAccessOpen : true,
                 RepairMode = train.contains_repair_wagon ? Mathf.Clamp01(train.repair_mode) : 0f,
                 RepairType = repairType,
                 RailCleanerActive = railCleanerActive,
@@ -2433,6 +2447,7 @@ namespace ElectricTrainsLan
                         bool accessOpen = reader.ReadBoolean();
                         LanPlayer p = FindPlayer(playerId);
                         if (p != null) p.AccessOpen = accessOpen;
+                        if (ghosts != null) ghosts.SetPlayerAccessOpen(playerId, accessOpen);
                         BroadcastToReady(Protocol.TrainAccess(playerId, accessOpen), playerId);
                         break;
                     }
@@ -2764,6 +2779,7 @@ namespace ElectricTrainsLan
                         bool accessOpen = reader.ReadBoolean();
                         LanPlayer p = FindPlayer(pId);
                         if (p != null) p.AccessOpen = accessOpen;
+                        if (ghosts != null) ghosts.SetPlayerAccessOpen(pId, accessOpen);
                         break;
                     }
                     case Protocol.MsgTargetsSync:
@@ -4957,8 +4973,8 @@ namespace ElectricTrainsLan
             controls ctrl = controls.CTRL;
             MainTrain localTrain = ctrl != null ? ctrl.train : null;
             bool moveRunning = localTrain != null && FreeTrainMoveRunningField != null && (bool)FreeTrainMoveRunningField.GetValue(localTrain);
-            if (localTrain == null || localTrain.train_collided || moveRunning) return;
-            if (localTrain.speed > 0.3f)
+            if (localTrain == null || moveRunning) return;
+            if (!localTrain.train_collided && localTrain.speed > 0.3f)
             {
                 SetStatus("Остановите поезд перед переключением на другой состав.");
                 return;
@@ -4966,8 +4982,12 @@ namespace ElectricTrainsLan
 
             GhostTrain ghost;
             if (ghosts == null || !ghosts.TryGetGhost(ownerId, slot, out ghost)) return;
-            // Parked/added trains are public: any player may switch to them regardless of
-            // who used them before. Only the active train (slot 0) is owner-gated.
+            LanPlayer owner = FindPlayer(ownerId);
+            if (!ghost.AccessOpen || (slot <= 15 && owner != null && !owner.AccessOpen))
+            {
+                SetStatus("Владелец закрыл доступ к этому поезду.");
+                return;
+            }
             if (ghost.Collided || ghost.CurrentSpeed > 0.5f)
             {
                 SetStatus("Этот состав нельзя переключить сейчас.");
@@ -5149,7 +5169,6 @@ namespace ElectricTrainsLan
         private void HandleClaimTrain(int requesterId, byte slot)
         {
             if (!IsConnected || !levelReady || slot == 0 || requesterId == LocalPlayerId) return;
-            // Parked/added trains are public; do not gate claims on the old owner's access toggle.
 
             controls ctrl = controls.CTRL;
             if (ctrl == null) return;
@@ -5171,6 +5190,11 @@ namespace ElectricTrainsLan
             else if (ft != null)
             {
                 mt = ft.GetComponent<MainTrain>();
+            }
+
+            if (!LocalAccessOpen && (slot <= 15 || IsUserAddedFreeTrain(ft)))
+            {
+                return;
             }
 
             TrainTransferData transfer = ExtractAndReleaseLocalTrain(ctrl, ft, mt, requesterId, slot, obj, true);
@@ -6042,6 +6066,7 @@ namespace ElectricTrainsLan
             go.name = data.SourceName + nameTag + seq;
 
             ft.randomizeOrderAtStart = false;
+            ft.allow_random_wagon_reverse = false;
             ft.start_cur = data.Cur;
             ft.start_increment = data.Increment;
             ft.texture_version = data.TextureVersion;
@@ -6209,10 +6234,24 @@ namespace ElectricTrainsLan
                 }
             }
 
+            if (ft.wagon_tc != null)
+            {
+                int tcClearCount = Mathf.Min(ft.Real_wagon_count, ft.wagon_tc.Length);
+                for (int i = 0; i < tcClearCount; i++)
+                {
+                    if (ft.wagon_tc[i] != null) ft.wagon_tc[i].reversed_at_start = false;
+                }
+            }
+
             // Let Awake/Start initialize wagon arrays & textures cleanly.
             yield return null;
 
             if (ft == null || mt == null || ctrl == null || ctrl.train == null) yield break;
+
+            if (!hasMixedSources && data.Reversed && !ft.reversed)
+            {
+                try { ft.reverse(); } catch { }
+            }
 
             ft.cur = data.Cur;
             ft.increment = data.Increment;
@@ -6499,6 +6538,12 @@ namespace ElectricTrainsLan
             }
 
             AudioSource.PlayClipAtPoint(am.sounds[soundIdx].clip, playPos, vol);
+        }
+
+        public float GetNearestGhostTrackDistance(MainTrain local)
+        {
+            if (ghosts == null || local == null) return 1000f;
+            return ghosts.GetNearestGhostDistanceAlongTrack(local, PathAnalizer.PA, 1000f);
         }
 
         internal static void ClearTrainIdFromPathAnalizer(PathAnalizer pa, int trainId)
