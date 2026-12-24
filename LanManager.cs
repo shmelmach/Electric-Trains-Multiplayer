@@ -32,7 +32,7 @@ namespace ElectricTrainsLan
     /// Main-thread coordinator: owns the sockets, turns network events into game
     /// actions, captures/sends train snapshots and drives the ghost trains.
     /// </summary>
-    public class LanManager : MonoBehaviour
+    public partial class LanManager : MonoBehaviour
     {
         public enum LanMode
         {
@@ -162,10 +162,6 @@ namespace ElectricTrainsLan
             typeof(MainTrain).GetField("grinder", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         private static readonly System.Reflection.FieldInfo GrinderVolumeField =
             typeof(TrackRoughnessGrinder).GetField("volume", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        private static readonly System.Reflection.FieldInfo TcStrelaAnimField =
-            typeof(TrainCollisionMain).GetField("strelaAnim", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        private static readonly System.Reflection.FieldInfo TcReloadAnimField =
-            typeof(TrainCollisionMain).GetField("reloadAnim", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         private static readonly System.Reflection.FieldInfo TcSnoplowAnimField =
             typeof(TrainCollisionMain).GetField("snoplowAnim", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         private static readonly System.Reflection.FieldInfo DtRepairRunningField =
@@ -179,7 +175,7 @@ namespace ElectricTrainsLan
         private static readonly System.Reflection.FieldInfo RdgPoolField =
             typeof(RailDirtGenerator).GetField("raildirtPool", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
-        private float nextRoadEventsSyncAt;
+        private float nextRoadEventsSyncAt, nextWorldRefresh;
         private int lastRoadEventsHash;
         private readonly HashSet<int> clientRoadDamageActive = new HashSet<int>();
         private readonly HashSet<int> clientRoadRoughnessActive = new HashSet<int>();
@@ -266,10 +262,10 @@ namespace ElectricTrainsLan
 
         // ------------------------------------------------------------------ public API
 
-        public bool StartHost()
+        public bool StartHost(bool accessOpen = true)
         {
             StopSession(null);
-            LocalAccessOpen = true;
+            LocalAccessOpen = accessOpen;
             hasPendingAssignedSpawn = false;
 
             NetServer newServer = new NetServer();
@@ -308,18 +304,19 @@ namespace ElectricTrainsLan
                 Id = 0,
                 Name = Protocol.SafeName(PlayerName),
                 IsHost = true,
+                AccessOpen = LocalAccessOpen,
                 Ready = false,
                 HelloReceived = true
             });
 
-            SetStatus("Сервер запущен на порту " + Port + ". Запустите фриплей.");
+            SetStatus("Сервер запущен на порту " + Port + ".");
             return true;
         }
 
-        public bool StartClient()
+        public bool StartClient(bool accessOpen = true)
         {
             StopSession(null);
-            LocalAccessOpen = true;
+            LocalAccessOpen = accessOpen;
             hasPendingAssignedSpawn = false;
             Time.timeScale = 1f;
             AudioListener.pause = false;
@@ -402,10 +399,15 @@ namespace ElectricTrainsLan
 
         private void ResetLevelTracking()
         {
+            if (hasTraffic) ClearTraffic();
+            hasTraffic = false;
+            nextTrafficAt = nextFullSwitchAt = 0f;
             ownedTrains.Clear();
             assignedSlots.Clear();
             activeSentSlots.Clear();
             knownWagonSource.Clear();
+            wheelCache.Clear();
+            turntableTarget = -1;
             knownWagonTexVersion.Clear();
             sceneFreeInitialPos.Clear();
             dirtySceneFreeTrains.Clear();
@@ -421,7 +423,7 @@ namespace ElectricTrainsLan
             lastAddedTrainCount = 0;
             lastAliveTrackedCount = 0;
             lastTargetsHash = 0;
-            nextRoadEventsSyncAt = 0f;
+            nextWorldRefresh = nextRoadEventsSyncAt = 0f;
             lastRoadEventsHash = 0;
             clientRoadDamageActive.Clear();
             clientRoadRoughnessActive.Clear();
@@ -631,12 +633,20 @@ namespace ElectricTrainsLan
                 SyncTargetsHost(ctrl, false);
             }
 
+            if (Mode == LanMode.Client) SyncTurntable(false);
             if (now >= nextRoadEventsSyncAt)
             {
                 if (Mode == LanMode.Host)
                 {
                     nextRoadEventsSyncAt = now + 0.5f;
-                    SyncRoadEventsHost(false);
+                    SyncTurntable(false);
+                    bool refresh = now >= nextWorldRefresh;
+                    if (refresh)
+                    {
+                        nextWorldRefresh = now + 8f;
+                        SendSceneCargo();
+                    }
+                    SyncRoadEventsHost(refresh);
                 }
                 else if (Mode == LanMode.Client)
                 {
@@ -646,10 +656,7 @@ namespace ElectricTrainsLan
             }
 
             ghosts.Update();
-            if (Mode == LanMode.Host)
-            {
-                ghosts.UpdateHostBlockOccupation();
-            }
+            SyncTraffic(now, train);
             if (Mode == LanMode.Client && aiSync != null)
             {
                 aiSync.UpdateClient(InterpolationDelay);
@@ -725,6 +732,7 @@ namespace ElectricTrainsLan
             else if (Mode == LanMode.Client)
             {
                 loadingLevel = false;
+                ClearTraffic();
                 CleanupClientDuplicateAddedTrains();
                 ApplyAssignedSpawnIfPending();
                 LanPlayer self = FindPlayer(LocalPlayerId);
@@ -1066,6 +1074,10 @@ namespace ElectricTrainsLan
                 }
                 aliveCount++;
                 if (parked == activeTrain) continue;
+                if (activeTrain != null && activeTrain.wagon != null && parked.wagon != null &&
+                    parked.Real_wagon_count > 0 && parked.wagon[0] != null &&
+                    Array.IndexOf(activeTrain.wagon, parked.wagon[0], 0,
+                        Mathf.Min(activeTrain.Real_wagon_count, activeTrain.wagon.Length)) >= 0) continue;
 
                 byte slot = GetOrAssignSlot(parked, 1, 15);
                 if (slot == 0) continue;
@@ -1736,8 +1748,6 @@ namespace ElectricTrainsLan
                 if (wAnim > doorAnim) doorAnim = wAnim;
             }
 
-            float ftTrackRepairAnim = 0f;
-            float ftTrackReloadAnim = 1f;
             float ftSnowplowAnim = 0f;
             if (ft.wagon_tc != null)
             {
@@ -1745,17 +1755,6 @@ namespace ElectricTrainsLan
                 {
                     TrainCollisionMain wtc = ft.wagon_tc[i];
                     if (wtc == null) continue;
-                    if (wtc.track_repair_wagon)
-                    {
-                        if (TcStrelaAnimField != null)
-                        {
-                            try { ftTrackRepairAnim = Mathf.Max(ftTrackRepairAnim, Mathf.Clamp01((float)TcStrelaAnimField.GetValue(wtc))); } catch { }
-                        }
-                        if (TcReloadAnimField != null)
-                        {
-                            try { ftTrackReloadAnim = Mathf.Clamp01((float)TcReloadAnimField.GetValue(wtc)); } catch { }
-                        }
-                    }
                     if (wtc.snowplow_wagon && TcSnoplowAnimField != null)
                     {
                         try
@@ -1792,8 +1791,6 @@ namespace ElectricTrainsLan
                 RailCleanerActive = false,
                 GrinderActive = false,
                 SnowplowActive = false,
-                TrackRepairAnim = ftTrackRepairAnim,
-                TrackReloadAnim = ftTrackReloadAnim,
                 SnowplowAnim = ftSnowplowAnim,
                 DoorAnim = doorAnim,
                 StationSide = (sbyte)Mathf.Clamp(ft.station_side_cur, -1, 1),
@@ -1851,8 +1848,6 @@ namespace ElectricTrainsLan
                 grinderActive = grinderObj != null ? (gVol > 0.01f) : (train.speed > 0.05f && train.speed < 8.5f);
             }
 
-            float trackRepairAnim = 0f;
-            float trackReloadAnim = 1f;
             float snowplowAnim = train.contains_snowplow_wagon ? Mathf.Clamp01(train.snowplow_mode) : 0f;
             bool snowplowLowered = false;
             if (train.wagon_tc != null)
@@ -1864,17 +1859,6 @@ namespace ElectricTrainsLan
                     if (train.contains_repair_wagon && wtc.repair_wagon && repairType == 0)
                     {
                         repairType = (byte)Mathf.Clamp(wtc.repair_type, 0, 255);
-                    }
-                    if (wtc.track_repair_wagon)
-                    {
-                        if (TcStrelaAnimField != null)
-                        {
-                            try { trackRepairAnim = Mathf.Max(trackRepairAnim, Mathf.Clamp01((float)TcStrelaAnimField.GetValue(wtc))); } catch { }
-                        }
-                        if (TcReloadAnimField != null)
-                        {
-                            try { trackReloadAnim = Mathf.Clamp01((float)TcReloadAnimField.GetValue(wtc)); } catch { }
-                        }
                     }
                     if (train.contains_snowplow_wagon && wtc.snowplow_wagon && TcSnoplowAnimField != null)
                     {
@@ -1914,8 +1898,6 @@ namespace ElectricTrainsLan
                 RailCleanerActive = railCleanerActive,
                 GrinderActive = grinderActive,
                 SnowplowActive = snowplowActive,
-                TrackRepairAnim = trackRepairAnim,
-                TrackReloadAnim = trackReloadAnim,
                 SnowplowAnim = snowplowAnim,
                 DoorAnim = doorAnim,
                 StationSide = (sbyte)Mathf.Clamp(train.station_side_cur, -1, 1),
@@ -1958,10 +1940,16 @@ namespace ElectricTrainsLan
                 int texVersion = ResolveWagonTextureVersion(mainTrain, body, tc, defaultTexVersion);
                 string source = fixedSourceName ?? ResolveWagonSourceName(body, tc);
 
+                float boom = 0f, reload = 1f;
+                if (tc != null && tc.track_repair_wagon) tc.GetRepairWagonParams(out boom, out reload);
                 wagons.Add(new WagonTransform
                 {
                     Position = visual.position,
-                    Rotation = visual.rotation
+                    Rotation = visual.rotation,
+                    Wheels = CaptureWheels(visual),
+                    Cargo = GetCargo(body),
+                    Boom = (byte)Mathf.RoundToInt(Mathf.Clamp01(boom) * 255f),
+                    Reload = (byte)Mathf.RoundToInt(Mathf.Clamp01(reload) * 255f)
                 });
                 visualNames.Add(GetOrBuildWagonDescriptor(body, visual, texVersion, source));
 
@@ -2175,6 +2163,7 @@ namespace ElectricTrainsLan
             string name = player.Name;
             Players.Remove(player);
             ghosts.Remove(playerId);
+            ClearTraffic(playerId);
             clientPings.Remove(playerId);
             recentAssignedSpawns.Remove(playerId);
 
@@ -2236,13 +2225,20 @@ namespace ElectricTrainsLan
 
                         player.Ready = true;
                         s.Broadcast(Protocol.PlayerJoined(playerId, player.Name, false), playerId);
+                        foreach (var member in Players)
+                            if (member.Ready && member.Id != playerId)
+                                s.Send(playerId, Protocol.TrainAccess(member.Id, member.AccessOpen));
+                        BroadcastToReady(Protocol.TrainAccess(playerId, player.AccessOpen), playerId);
                         SetStatus(player.Name + " в игре");
 
                         if (levelReady)
                         {
                             if (!player.SaveSent) SendSaveTo(player);
+                            nextFullSwitchAt = nextSwitchSyncAt = nextTrafficAt = 0f;
                             SyncTargetsHost(controls.CTRL, true);
                             SyncRoadEventsHost(true);
+                            SyncTurntable(true);
+                            SendSceneCargo();
                             if (aiSync != null)
                             {
                                 List<AiSpawnData> dynSpawns = aiSync.GetAllDynamicSpawns();
@@ -2422,6 +2418,7 @@ namespace ElectricTrainsLan
                         player.SaveSent = false;
                         player.Ready = false;
                         if (ghosts != null) ghosts.Remove(playerId);
+                        ClearTraffic(playerId);
                         s.Broadcast(Protocol.PlayerLeft(playerId), playerId);
                         s.Send(playerId, Protocol.WorldReset());
                         SendSaveTo(player);
@@ -2451,6 +2448,26 @@ namespace ElectricTrainsLan
                         BroadcastToReady(Protocol.TrainAccess(playerId, accessOpen), playerId);
                         break;
                     }
+                    case Protocol.MsgTraffic:
+                        if (FindPlayer(playerId)?.Ready == true) ReceiveTraffic(reader, playerId);
+                        break;
+                    case Protocol.MsgTurntable:
+                    {
+                        int direction = reader.ReadInt32();
+                        var rs = rotation_switch.RS;
+                        if (FindPlayer(playerId)?.Ready == true && rs != null && rs.isActiveAndEnabled &&
+                            rs.angles != null && rs.angles.Count > 1 && (direction == 1 || direction == -1))
+                        {
+                            rs.Rotate_To_Next_Line_Start(direction);
+                        }
+                        break;
+                    }
+                    case Protocol.MsgCoupled:
+                        if (FindPlayer(playerId)?.Ready == true) ReceiveCoupling(reader, playerId);
+                        break;
+                    case Protocol.MsgRoughnessWork:
+                        if (FindPlayer(playerId)?.Ready == true) ReceiveWork(reader);
+                        break;
                     case Protocol.MsgRoadEventAction:
                     {
                         byte kind = reader.ReadByte();
@@ -2510,8 +2527,10 @@ namespace ElectricTrainsLan
                             Id = playerId,
                             Name = Protocol.SafeName(PlayerName),
                             IsHost = false,
+                            AccessOpen = LocalAccessOpen,
                             Ready = false
                         });
+                        c.Send(Protocol.TrainAccess(playerId, LocalAccessOpen));
                         SetStatus("Подключено к " + hostName + ". Загрузка игры...");
                         break;
                     }
@@ -2567,6 +2586,7 @@ namespace ElectricTrainsLan
                         LanPlayer player = FindPlayer(playerId);
                         if (player != null) Players.Remove(player);
                         ghosts.Remove(playerId);
+                        ClearTraffic(playerId);
                         break;
                     }
                     case Protocol.MsgState:
@@ -2756,6 +2776,18 @@ namespace ElectricTrainsLan
                         HandleRemoveSceneTrain(tName, tPos, -1);
                         break;
                     }
+                    case Protocol.MsgCoupled:
+                        ReceiveCoupling(reader, -1);
+                        break;
+                    case Protocol.MsgTraffic:
+                        ReceiveTraffic(reader, -1);
+                        break;
+                    case Protocol.MsgSceneCargo:
+                        ReceiveSceneCargo(reader);
+                        break;
+                    case Protocol.MsgTurntable:
+                        turntableTarget = reader.ReadInt32();
+                        break;
                     case Protocol.MsgRoadEventsSync:
                     {
                         ApplyRoadEventsSyncOnClient(reader);
@@ -3117,7 +3149,12 @@ namespace ElectricTrainsLan
             if (mt == null || mt.wagon == null || mt.Real_wagon_count <= 0) return;
 
             PathAnalizer pa = PathAnalizer.PA;
-            if (pa != null) ClearTrainIdFromPathAnalizer(pa, mt.train_id);
+            if (pa != null && mt.train_id >= 0)
+            {
+                // A joining client inherits the host locomotive's old route, including ID zero.
+                ClearTrainIdFromPathAnalizer(pa, mt.train_id, true);
+                ReservedField?.SetValue(mt, false);
+            }
 
             mt.cur = assignedSpawnCur;
             mt.increment = assignedSpawnInc != 0 ? assignedSpawnInc : 1;
@@ -3376,15 +3413,13 @@ namespace ElectricTrainsLan
 
         private void TryHideUntouchedSceneDuplicate(PlayerSnapshot snapshot)
         {
-            if (snapshot == null || string.IsNullOrEmpty(snapshot.TrainName) || snapshot.Wagons == null || snapshot.Wagons.Length == 0)
+            if (snapshot == null || snapshot.Wagons == null || snapshot.Wagons.Length == 0)
             {
                 return;
             }
             controls ctrl = controls.CTRL;
             if (ctrl == null) return;
 
-            Vector3 snapHead = snapshot.Wagons[0].Position;
-            Vector3 snapTail = snapshot.Wagons[snapshot.Wagons.Length - 1].Position;
             HashSet<FreeTrain> seen = new HashSet<FreeTrain>();
 
             GameObject[] sceneTrains = GetSceneTrains(ctrl);
@@ -3394,7 +3429,7 @@ namespace ElectricTrainsLan
                 {
                     GameObject go = sceneTrains[i];
                     if (go == null) continue;
-                    TryHideSnapshotDuplicate(ctrl, go.GetComponent<FreeTrain>(), snapshot, snapHead, snapTail, seen);
+                    TryHideSnapshotDuplicate(ctrl, go.GetComponent<FreeTrain>(), snapshot, seen);
                 }
             }
 
@@ -3403,46 +3438,61 @@ namespace ElectricTrainsLan
             {
                 foreach (FreeTrain ft in added.Values)
                 {
-                    TryHideSnapshotDuplicate(ctrl, ft, snapshot, snapHead, snapTail, seen);
+                    TryHideSnapshotDuplicate(ctrl, ft, snapshot, seen);
                 }
             }
             if (ctrl.freetrainpool != null)
             {
                 for (int i = 0; i < ctrl.freetrainpool.Length; i++)
                 {
-                    TryHideSnapshotDuplicate(ctrl, ctrl.freetrainpool[i], snapshot, snapHead, snapTail, seen);
+                    TryHideSnapshotDuplicate(ctrl, ctrl.freetrainpool[i], snapshot, seen);
                 }
             }
+        }
+
+        internal static bool ContainsCars(PlayerSnapshot snapshot, int count, Func<int, Vector3> position)
+        {
+            var cars = snapshot.Wagons;
+            if (count < 1 || count > cars.Length) return false;
+            Vector3 first = position(0);
+            for (int start = 0; start < cars.Length; start++)
+            {
+                if ((cars[start].Position - first).sqrMagnitude > 4f) continue;
+                for (int step = -1; step <= 1; step += 2)
+                {
+                    int end = start + step * (count - 1);
+                    if (end < 0 || end >= cars.Length) continue;
+                    int i = 1;
+                    while (i < count && (cars[start + step * i].Position - position(i)).sqrMagnitude <= 4f) i++;
+                    if (i == count) return true;
+                }
+            }
+            return false;
         }
 
         private void TryHideSnapshotDuplicate(
             controls ctrl,
             FreeTrain ft,
             PlayerSnapshot snapshot,
-            Vector3 snapHead,
-            Vector3 snapTail,
             HashSet<FreeTrain> seen)
         {
             if (ft == null || !seen.Add(ft)) return;
             if (ft.base_train || !ft.enabled || !ft.gameObject.activeInHierarchy) return;
             if (hiddenSceneFreeTrains.Contains(ft)) return;
-            if (ft.wagon == null || ft.Real_wagon_count != snapshot.Wagons.Length) return;
+            if (ft.wagon == null || ft.Real_wagon_count <= 0 || ft.Real_wagon_count > ft.wagon.Length ||
+                ft.Real_wagon_count > snapshot.Wagons.Length) return;
             if (ft.wagon[0] != null && IsOwnedWagon(ft.wagon[0])) return;
             if (ctrl != null && ctrl.train != null && ft == ctrl.train.freetrainMirror) return;
 
-            string src = ResolveTrainPrefabName(ft.GetComponent<MainTrain>(), ft);
-            bool exactName = !string.IsNullOrEmpty(src) && string.Equals(src, snapshot.TrainName, StringComparison.Ordinal);
-
-            // Match by position proximity (within 8m of head or tail) so only the exact claimed depot/scene train is hidden.
-            Vector3 localHead = ft.wagon[0] != null ? ft.wagon[0].transform.position : Vector3.zero;
-            Rigidbody lastRb = ft.wagon[ft.Real_wagon_count - 1];
-            Vector3 localTail = lastRb != null ? lastRb.transform.position : localHead;
-            bool bothEndsMatch = (localHead - snapHead).sqrMagnitude < 16f && (localTail - snapTail).sqrMagnitude < 16f;
-            bool nearMatch = exactName && (
-                (localHead - snapHead).sqrMagnitude < 64f ||
-                (localHead - snapTail).sqrMagnitude < 64f ||
-                (localTail - snapHead).sqrMagnitude < 64f);
-            if (!nearMatch && !bothEndsMatch) return;
+            // Match the whole original string of cars, including a reversed coupling in a longer train.
+            if (!ContainsCars(snapshot, ft.Real_wagon_count, i =>
+            {
+                if (ft.wagon[i] == null) return Vector3.positiveInfinity;
+                Transform body = ft.wagon[i].transform;
+                return body.childCount > 0 ? body.GetChild(0).position : body.position;
+            })) return;
+            for (int i = 1; i < ft.Real_wagon_count; i++)
+                if (IsOwnedWagon(ft.wagon[i])) return;
 
             hiddenSceneFreeTrains.Add(ft);
             dirtySceneFreeTrains.Remove(ft);
@@ -3610,10 +3660,12 @@ namespace ElectricTrainsLan
                 return;
             }
 
+            bool full = Time.realtimeSinceStartup >= nextFullSwitchAt;
+            if (full) nextFullSwitchAt = Time.realtimeSinceStartup + 3f;
             List<KeyValuePair<ushort, byte>> changes = null;
             for (int i = 0; i < states.Length; i++)
             {
-                if (states[i] != lastSwitchStates[i])
+                if (full || states[i] != lastSwitchStates[i])
                 {
                     lastSwitchStates[i] = states[i];
                     if (changes == null) changes = new List<KeyValuePair<ushort, byte>>();
@@ -3660,7 +3712,7 @@ namespace ElectricTrainsLan
             if (states == null || switchIdx >= states.Length) return;
             if (state > 1) return;
 
-            pa.switch_switch_to_state(switchIdx, state, senderId);
+            pa.switch_switch_to_state(switchIdx, state, PeerStart(senderId));
             if (switchIdx == pa.switch_num)
             {
                 if (pa.switch_info != null && pa.switch_info.Length > 0) pa.switch_info[0] = state;
@@ -3675,7 +3727,7 @@ namespace ElectricTrainsLan
             {
                 new KeyValuePair<ushort, byte>(switchIdx, states[switchIdx])
             };
-            BroadcastToReady(Protocol.SwitchSync(changes), senderId);
+            BroadcastToReady(Protocol.SwitchSync(changes), -1);
         }
 
         private void ApplySwitchChangesOnClient(List<KeyValuePair<ushort, byte>> changes)
@@ -3690,8 +3742,15 @@ namespace ElectricTrainsLan
                 byte state = changes[i].Value;
                 if (idx >= states.Length || state > 1) continue;
 
-                pa.switch_switch_to_state(idx, state, 0);
-                if (idx == pa.switch_num)
+                bool changed = states[idx] != state;
+                if (changed)
+                {
+                    pa.switch_switch_to_state(idx, state, HostBase);
+                    if (controls.CTRL != null)
+                        HarmonyLib.AccessTools.Field(typeof(controls), "last_block_point_to_check")?.SetValue(controls.CTRL, -1);
+                }
+                if (idx == pa.switch_num && (changed || (pa.switch_info != null &&
+                    pa.switch_info.Length > 0 && pa.switch_info[0] != state)))
                 {
                     if (pa.switch_info != null && pa.switch_info.Length > 0) pa.switch_info[0] = state;
                     if (HighlightPathMethod != null) { try { HighlightPathMethod.Invoke(pa, null); } catch { } }
@@ -5062,6 +5121,7 @@ namespace ElectricTrainsLan
             int wCount = Mathf.Min(ft.Real_wagon_count, ft.wagon.Length);
             string[] wagonSources = new string[wCount];
             int[] wagonTexVersions = new int[wCount];
+            byte[] cargo = new byte[wCount];
             int[] wagonRev = new int[wCount];
             float[] wDoorAnims = new float[wCount];
             int[] wDoorSides = new int[wCount];
@@ -5073,6 +5133,7 @@ namespace ElectricTrainsLan
                 TrainCollisionMain tc = (ft.wagon_tc != null && i < ft.wagon_tc.Length) ? ft.wagon_tc[i] : null;
                 string wSrc = ResolveWagonSourceName(ft.wagon[i], tc);
                 wagonSources[i] = (!string.IsNullOrEmpty(wSrc) && DoesPrefabExist(wSrc)) ? wSrc : (sourceName ?? "");
+                cargo[i] = GetCargo(ft.wagon[i]);
                 wagonTexVersions[i] = ResolveWagonTextureVersion(mt, ft.wagon[i], tc, defaultTex);
                 wagonRev[i] = tc != null ? tc.reversed_int : 1;
                 wDoorAnims[i] = tc != null ? tc.door_anim : 0f;
@@ -5106,6 +5167,7 @@ namespace ElectricTrainsLan
                 BornWagonCount = wCount,
                 WagonSourceNames = wagonSources,
                 WagonTextureVersions = wagonTexVersions,
+                WagonCargo = cargo,
                 Cur = ft.cur,
                 Increment = ft.increment,
                 Pos = ft.pos,
@@ -5439,7 +5501,9 @@ namespace ElectricTrainsLan
                         if (trPool[i] != null && trPool[i].gameObject.activeSelf)
                         {
                             activeTr.Add(i);
-                            hash = hash * 31 + i + trPool[i].pointStart * 13 + Mathf.RoundToInt(trPool[i].roughnessLevel * 10f);
+                            var state = new TrackRoughnessObjData();
+                            trPool[i].SaveData(ref state);
+                            hash = hash * 31 + i + RoughnessHash(state);
                         }
                     }
                 }
@@ -5616,13 +5680,25 @@ namespace ElectricTrainsLan
                 {
                     try
                     {
-                        if (!trPool[idx].gameObject.activeSelf || trPool[idx].pointStart != d.pointStart)
+                        var obj = trPool[idx];
+                        if (obj.gameObject.activeSelf)
                         {
-                            trPool[idx].gameObject.SetActive(true);
-                            trPool[idx].LoadData(ref d);
+                            var current = new TrackRoughnessObjData();
+                            obj.SaveData(ref current);
+                            if (RoughnessHash(current) == RoughnessHash(d)) continue;
+                            if (current.fullyFound && (!d.fullyFound || current.pointStart != d.pointStart ||
+                                current.pointEnd != d.pointEnd))
+                                tr.SetSpeedLimits(current.pointStart, current.pointEnd, current.distToSetLimit, -1);
                         }
+                        obj.StopAllCoroutines();
+                        obj.transform.position = d.pos;
+                        obj.gameObject.SetActive(true);
+                        // Only the host advances discovery and grinding timers.
+                        d.checkIfFullyFound_running = d.checkAllRoughnessAreLower_running = false;
+                        obj.LoadData(ref d);
+                        obj.ShowIcon(d.showOnMap && controls.CTRL != null && controls.CTRL.minimap_enabled);
                     }
-                    catch { }
+                    catch (Exception ex) { Log("Track roughness sync: " + ex.Message); }
                 }
             }
             if (tr != null && trPool != null)
@@ -5733,32 +5809,6 @@ namespace ElectricTrainsLan
                         {
                             clientRoadDamageActive.Remove(done[i]);
                             client.Send(Protocol.RoadEventAction(0, (ushort)done[i]));
-                        }
-                    }
-                }
-            }
-
-            if (clientRoadRoughnessActive.Count > 0)
-            {
-                TrackRoughness tr = TrackRoughness.TR;
-                TrackRoughnessObj[] trPool = tr != null ? tr.trackRoughnessPool : null;
-                if (trPool != null)
-                {
-                    List<int> done = null;
-                    foreach (int idx in clientRoadRoughnessActive)
-                    {
-                        if (idx >= 0 && idx < trPool.Length && trPool[idx] != null && !trPool[idx].gameObject.activeSelf)
-                        {
-                            if (done == null) done = new List<int>();
-                            done.Add(idx);
-                        }
-                    }
-                    if (done != null)
-                    {
-                        for (int i = 0; i < done.Count; i++)
-                        {
-                            clientRoadRoughnessActive.Remove(done[i]);
-                            client.Send(Protocol.RoadEventAction(1, (ushort)done[i]));
                         }
                     }
                 }
@@ -5930,18 +5980,6 @@ namespace ElectricTrainsLan
                         {
                             tdPool[idx].gameObject.SetActive(false);
                         }
-                        SyncRoadEventsHost(true);
-                    }
-                    break;
-                }
-                case 1:
-                {
-                    TrackRoughness tr = TrackRoughness.TR;
-                    TrackRoughnessObj[] trPool = tr != null ? tr.trackRoughnessPool : null;
-                    if (tr != null && trPool != null && idx < trPool.Length && trPool[idx] != null && trPool[idx].gameObject.activeSelf)
-                    {
-                        try { tr.SetSpeedLimits(trPool[idx].pointStart, trPool[idx].pointEnd, trPool[idx].distToSetLimit, -1); } catch { }
-                        trPool[idx].gameObject.SetActive(false);
                         SyncRoadEventsHost(true);
                     }
                     break;
@@ -6283,6 +6321,8 @@ namespace ElectricTrainsLan
                 if (ft.wagon_tc != null && i < ft.wagon_tc.Length && ft.wagon_tc[i] != null)
                 {
                     TrainCollisionMain tc = ft.wagon_tc[i];
+                    if (data.WagonCargo != null && i < data.WagonCargo.Length && tc.transform.childCount > 0)
+                        ApplyCargo(tc.transform.GetChild(0), data.WagonCargo[i]);
                     if (data.WagonReversedInt != null && i < data.WagonReversedInt.Length && tc.reversed_int != data.WagonReversedInt[i])
                     {
                         if (FreeReverseByWagonMethod != null)
@@ -6546,9 +6586,9 @@ namespace ElectricTrainsLan
             return ghosts.GetNearestGhostDistanceAlongTrack(local, PathAnalizer.PA, 1000f);
         }
 
-        internal static void ClearTrainIdFromPathAnalizer(PathAnalizer pa, int trainId)
+        internal static void ClearTrainIdFromPathAnalizer(PathAnalizer pa, int trainId, bool includeMain = false)
         {
-            if (pa == null || trainId <= 0) return;
+            if (pa == null || trainId < 0 || (trainId == 0 && !includeMain)) return;
             if (pa.blocks != null)
             {
                 for (int i = 0; i < pa.blocks.Length; i++)

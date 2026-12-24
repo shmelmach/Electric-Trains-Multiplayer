@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 8;
+        public const byte Version = 10;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -48,6 +48,11 @@ namespace ElectricTrainsLan.Net
         public const byte MsgTargetsSync = 31;
         public const byte MsgRoadEventsSync = 32;
         public const byte MsgRoadEventAction = 33;
+        public const byte MsgTurntable = 34;
+        public const byte MsgRoughnessWork = 35;
+        public const byte MsgSceneCargo = 36;
+        public const byte MsgCoupled = 37;
+        public const byte MsgTraffic = 38;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
@@ -249,8 +254,6 @@ namespace ElectricTrainsLan.Net
             if (snapshot.GrinderActive) fxFlags |= 2;
             if (snapshot.SnowplowActive) fxFlags |= 4;
             w.Write(fxFlags);
-            w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.TrackRepairAnim * 255f), 0, 255));
-            w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.TrackReloadAnim * 255f), 0, 255));
             w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.SnowplowAnim * 255f), 0, 255));
             w.Write(snapshot.DoorAnim);
             w.Write(snapshot.StationSide);
@@ -273,6 +276,16 @@ namespace ElectricTrainsLan.Net
                 w.Write(visualName);
                 w.Write(doorAnim);
                 w.Write(doorSide);
+                w.Write(t.Cargo);
+                w.Write(t.Boom);
+                w.Write(t.Reload);
+                int wheels = Math.Min(64, t.Wheels?.Length ?? 0);
+                w.Write((byte)wheels);
+                for (int j = 0; j < wheels; j++)
+                {
+                    var q = t.Wheels[j];
+                    w.Write(q.x); w.Write(q.y); w.Write(q.z); w.Write(q.w);
+                }
                 w.Write(t.Position.x);
                 w.Write(t.Position.y);
                 w.Write(t.Position.z);
@@ -312,8 +325,6 @@ namespace ElectricTrainsLan.Net
             s.RailCleanerActive = (fxFlags & 1) != 0;
             s.GrinderActive = (fxFlags & 2) != 0;
             s.SnowplowActive = (fxFlags & 4) != 0;
-            s.TrackRepairAnim = r.ReadByte() / 255f;
-            s.TrackReloadAnim = r.ReadByte() / 255f;
             s.SnowplowAnim = r.ReadByte() / 255f;
             s.DoorAnim = r.ReadSingle();
             s.StationSide = r.ReadSByte();
@@ -330,6 +341,14 @@ namespace ElectricTrainsLan.Net
                 s.WagonDoorAnims[i] = r.ReadByte();
                 s.WagonDoorSides[i] = r.ReadSByte();
                 WagonTransform t = new WagonTransform();
+                t.Cargo = r.ReadByte();
+                t.Boom = r.ReadByte();
+                t.Reload = r.ReadByte();
+                int wheels = r.ReadByte();
+                if (wheels > 64) throw new InvalidDataException("Wheel count");
+                if (wheels > 0) t.Wheels = new UnityEngine.Quaternion[wheels];
+                for (int j = 0; j < wheels; j++)
+                    t.Wheels[j] = new UnityEngine.Quaternion(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                 t.Position = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                 t.Rotation = new UnityEngine.Quaternion(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                 s.Wagons[i] = t;
@@ -368,6 +387,7 @@ namespace ElectricTrainsLan.Net
                         bool wagonCollided = s.WagonCollided != null && i < s.WagonCollided.Length && s.WagonCollided[i];
                         w.Write(wagonCollided);
                         WagonTransform wt = s.Wagons[i];
+                        w.Write(wt.Cargo);
                         w.Write(wt.Position.x);
                         w.Write(wt.Position.y);
                         w.Write(wt.Position.z);
@@ -409,6 +429,7 @@ namespace ElectricTrainsLan.Net
                 {
                     s.WagonCollided[i] = r.ReadBoolean();
                     WagonTransform wt = new WagonTransform();
+                    wt.Cargo = r.ReadByte();
                     wt.Position = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                     wt.Rotation = new UnityEngine.Quaternion(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                     s.Wagons[i] = wt;
@@ -533,6 +554,7 @@ namespace ElectricTrainsLan.Net
             for (int i = 0; i < wsCount; i++)
             {
                 w.Write(data.WagonSourceNames[i] ?? "");
+                w.Write(data.WagonCargo != null && i < data.WagonCargo.Length ? data.WagonCargo[i] : (byte)0);
                 w.Write(data.WagonTextureVersions != null && i < data.WagonTextureVersions.Length ? data.WagonTextureVersions[i] : 0);
             }
         }
@@ -589,9 +611,11 @@ namespace ElectricTrainsLan.Net
             if (wsCount > MaxWagons) throw new InvalidDataException("transfer wagon source count " + wsCount);
             d.WagonSourceNames = new string[wsCount];
             d.WagonTextureVersions = new int[wsCount];
+            d.WagonCargo = new byte[wsCount];
             for (int i = 0; i < wsCount; i++)
             {
                 d.WagonSourceNames[i] = r.ReadString();
+                d.WagonCargo[i] = r.ReadByte();
                 d.WagonTextureVersions[i] = r.ReadInt32();
             }
             return d;

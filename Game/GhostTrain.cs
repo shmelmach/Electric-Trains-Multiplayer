@@ -109,8 +109,6 @@ namespace ElectricTrainsLan.Game
         private bool lastRailCleanerActive;
         private bool lastGrinderActive;
         private bool lastSnowplowActive;
-        private float lastTrackRepairAnim = -1f;
-        private float lastTrackReloadAnim = -1f;
         private float lastSnowplowAnim = -1f;
 
         private static readonly int StrelaAnimHash = Animator.StringToHash("animValue");
@@ -373,8 +371,6 @@ namespace ElectricTrainsLan.Game
                 lastRailCleanerActive = false;
                 lastGrinderActive = false;
                 lastSnowplowActive = false;
-                lastTrackRepairAnim = -1f;
-                lastTrackReloadAnim = -1f;
                 lastSnowplowAnim = -1f;
                 if (wagons.Count == 0) return;
             }
@@ -481,9 +477,6 @@ namespace ElectricTrainsLan.Game
             bool cleanerChanged = !hasSpecialFxState || lastRailCleanerActive != snapshot.RailCleanerActive;
             bool grinderChanged = !hasSpecialFxState || lastGrinderActive != snapshot.GrinderActive;
             bool snowplowFxChanged = !hasSpecialFxState || lastSnowplowActive != snapshot.SnowplowActive;
-            bool repairAnimChanged = lastTrackRepairAnim < 0f ||
-                Mathf.Abs(lastTrackRepairAnim - snapshot.TrackRepairAnim) > 0.004f ||
-                Mathf.Abs(lastTrackReloadAnim - snapshot.TrackReloadAnim) > 0.004f;
             bool snowplowAnimChanged = lastSnowplowAnim < 0f ||
                 Mathf.Abs(lastSnowplowAnim - snapshot.SnowplowAnim) > 0.004f ||
                 snowplowFxChanged;
@@ -492,11 +485,9 @@ namespace ElectricTrainsLan.Game
             lastRailCleanerActive = snapshot.RailCleanerActive;
             lastGrinderActive = snapshot.GrinderActive;
             lastSnowplowActive = snapshot.SnowplowActive;
-            lastTrackRepairAnim = snapshot.TrackRepairAnim;
-            lastTrackReloadAnim = snapshot.TrackReloadAnim;
             lastSnowplowAnim = snapshot.SnowplowAnim;
 
-            if (!cleanerChanged && !grinderChanged && !snowplowFxChanged && !repairAnimChanged && !snowplowAnimChanged)
+            if (!cleanerChanged && !grinderChanged && !snowplowFxChanged && !snowplowAnimChanged)
             {
                 return;
             }
@@ -515,13 +506,6 @@ namespace ElectricTrainsLan.Game
                 if (snowplowFxChanged && w.SnowplowParticles != null)
                 {
                     ToggleParticleArray(w.SnowplowParticles, snapshot.SnowplowActive, 30f);
-                }
-                if (repairAnimChanged && w.TrackRepairAnimator != null)
-                {
-                    if (!w.TrackRepairAnimator.enabled) w.TrackRepairAnimator.enabled = true;
-                    w.TrackRepairAnimator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
-                    w.TrackRepairAnimator.SetFloat(StrelaAnimHash, snapshot.TrackRepairAnim);
-                    w.TrackRepairAnimator.SetFloat(ReloadAnimHash, snapshot.TrackReloadAnim);
                 }
                 if (snowplowAnimChanged && w.SnowplowAnimators != null)
                 {
@@ -740,6 +724,27 @@ namespace ElectricTrainsLan.Game
             }
         }
 
+        private static void ApplyWagonState(GhostWagon wagon, WagonTransform a, WagonTransform b, float t)
+        {
+            if (wagon.VisualGo != null) LanManager.ApplyCargo(wagon.VisualGo.transform, b.Cargo);
+            if (wagon.Wheels != null && a.Wheels != null && b.Wheels != null)
+            {
+                int n = Mathf.Min(wagon.Wheels.Length, Mathf.Min(a.Wheels.Length, b.Wheels.Length));
+                for (int j = 0; j < n; j++)
+                {
+                    Transform wheel = wagon.Wheels[j].WheelTransform;
+                    if (wheel != null) wheel.localRotation = Quaternion.Slerp(a.Wheels[j], b.Wheels[j], t);
+                }
+            }
+            Animator animator = wagon.TrackRepairAnimator;
+            if (animator != null && animator.isActiveAndEnabled)
+            {
+                animator.SetFloat(StrelaAnimHash, Mathf.Lerp(a.Boom, b.Boom, t) / 255f);
+                animator.SetFloat(ReloadAnimHash, Mathf.Lerp(a.Reload, b.Reload, t) / 255f);
+                animator.Update(0f);
+            }
+        }
+
         public void Update()
         {
             PlayerSnapshot from;
@@ -771,10 +776,11 @@ namespace ElectricTrainsLan.Game
                 }
                 wagon.Container.SetPositionAndRotation(position, rotation);
 
+                ApplyWagonState(wagon, a, b, clampedT);
                 if (wagon.HasPrevPos)
                 {
                     Vector3 delta = position - prevPos;
-                    if (delta.sqrMagnitude < 25f && wagon.Wheels != null && wagon.Wheels.Length > 0)
+                    if (a.Wheels == null && delta.sqrMagnitude < 25f && wagon.Wheels != null && wagon.Wheels.Length > 0)
                     {
                         float shift = Vector3.Dot(delta, wagon.Container.forward);
                         if (Mathf.Abs(shift) > 0.00001f)
@@ -1090,7 +1096,7 @@ namespace ElectricTrainsLan.Game
             Color32? wagonColor;
             ParseWagonDescriptor(descriptor, out rbName, out childName, out meshName, out texName, out texVersion, out wagonSource, out wagonColor);
 
-            string effectiveTrain = !string.IsNullOrEmpty(wagonSource) ? wagonSource : trainName;
+            string effectiveTrain = !string.IsNullOrEmpty(wagonSource) ? wagonSource : (trainName ?? "");
             if (IsRuntimePoolOrGenericTrainName(effectiveTrain)) effectiveTrain = "";
 
             Rigidbody sourceRb = null;
@@ -1107,7 +1113,9 @@ namespace ElectricTrainsLan.Game
             // 2. Prefer the exact source prefab asset unless the scene already has a multi-signal match (>= 120).
             GameObject loadedAsset = null;
             int prefabScore = 0;
-            if (sceneScore < 120 && !string.IsNullOrEmpty(effectiveTrain))
+            bool preferRig = effectiveTrain.IndexOf("s68", System.StringComparison.OrdinalIgnoreCase) >= 0 ||
+                effectiveTrain.IndexOf("dgku", System.StringComparison.OrdinalIgnoreCase) >= 0;
+            if ((preferRig || sceneScore < 120) && !string.IsNullOrEmpty(effectiveTrain))
             {
                 loadedAsset = LoadTrainPrefabAsset(effectiveTrain, prefabAssets);
                 if (loadedAsset != null)
@@ -1115,7 +1123,7 @@ namespace ElectricTrainsLan.Game
                     Rigidbody prefabRb;
                     Transform prefabVisual;
                     prefabScore = FindInHierarchy(loadedAsset, rbName, childName, meshName, index, out prefabRb, out prefabVisual);
-                    if (prefabVisual != null && (sourceVisual == null || prefabScore >= 100 || (prefabScore >= 30 && sceneScore < 100)))
+                    if (prefabVisual != null && (sourceVisual == null || (preferRig && prefabScore >= 30) || prefabScore >= 100 || (prefabScore >= 30 && sceneScore < 100)))
                     {
                         sourceRb = prefabRb;
                         sourceVisual = prefabVisual;

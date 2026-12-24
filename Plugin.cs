@@ -68,7 +68,7 @@ namespace ElectricTrainsLan
             harmony = new Harmony(Guid);
             harmony.PatchAll();
 
-            Logger.LogInfo(Name + " " + Version + " загружен. F8 — меню LAN.");
+            Logger.LogInfo(Name + " " + Version + " загружен. Мультиплеер доступен в главном меню.");
         }
 
         private void OnDestroy()

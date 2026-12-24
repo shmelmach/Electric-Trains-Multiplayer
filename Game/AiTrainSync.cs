@@ -46,7 +46,6 @@ namespace ElectricTrainsLan.Game
             public bool LastInsideLights;
             public bool LastActive = true;
             public float LastAppliedDoorAnim = -1f;
-            public int TrackPointHint = -1;
             public Vector3 LastSentHeadPos;
             public byte LastSentFlags;
             public byte LastSentDoorAnim;
@@ -89,8 +88,17 @@ namespace ElectricTrainsLan.Game
         private uint nextAiNetworkId = 1000001u;
         private float nextScanAt;
         private float nextFullSyncAt;
-        private float nextClientBlockOccupyAt;
         private float lastClientApplyTime;
+
+        internal void CollectTrafficIds(Dictionary<int, int> ids)
+        {
+            foreach (var entry in list)
+            {
+                var dt = entry.Train;
+                if (dt != null && dt.isActiveAndEnabled && !dt.train_hidden && dt.train_id > 0)
+                    ids[dt.train_id] = dt.train_id;
+            }
+        }
 
         public void Clear()
         {
@@ -273,6 +281,7 @@ namespace ElectricTrainsLan.Game
                         sample.WagonCollided[actual] = dt.wagon_collided != null && w < dt.wagon_collided.Length && dt.wagon_collided[w];
                         sample.Wagons[actual] = new WagonTransform
                         {
+                            Cargo = LanManager.GetCargo(rb),
                             Position = rb.transform.position,
                             Rotation = rb.transform.rotation
                         };
@@ -358,11 +367,6 @@ namespace ElectricTrainsLan.Game
             MainTrain localTrain = ctrl != null ? ctrl.train : null;
             Camera cam = Camera.main != null ? Camera.main : Camera.current;
             float renderTime = Time.realtimeSinceStartup - interpolationDelay;
-            float now = Time.realtimeSinceStartup;
-            bool updateBlocks = now >= nextClientBlockOccupyAt;
-            if (updateBlocks) nextClientBlockOccupyAt = now + 0.2f;
-            PathAnalizer pa = updateBlocks ? PathAnalizer.PA : null;
-
             for (int t = 0; t < list.Count; t++)
             {
                 TrackedAi entry = list[t];
@@ -377,11 +381,6 @@ namespace ElectricTrainsLan.Game
                 if (!from.Active || from.Wagons == null || from.Wagons.Length == 0 ||
                     to.Wagons == null || to.Wagons.Length == 0)
                 {
-                    if (updateBlocks && entry.TrackPointHint >= 0)
-                    {
-                        ClearClientDummyBlocks(dt.train_id);
-                        entry.TrackPointHint = -1;
-                    }
                     continue;
                 }
 
@@ -392,22 +391,6 @@ namespace ElectricTrainsLan.Game
                     ? Vector3.LerpUnclamped(from.Wagons[0].Position, to.Wagons[0].Position, posAlpha)
                     : from.Wagons[0].Position;
                 dt.pos = headPos;
-
-                if (updateBlocks && pa != null && !from.Collided)
-                {
-                    int cur = GhostManager.FindNearestTrackPoint(pa, headPos, entry.TrackPointHint);
-                    if (cur >= 0)
-                    {
-                        if (entry.TrackPointHint >= 0 && entry.TrackPointHint != cur && pa.points_block != null &&
-                            entry.TrackPointHint < pa.points_block.Length && cur < pa.points_block.Length &&
-                            pa.points_block[entry.TrackPointHint] != pa.points_block[cur])
-                        {
-                            try { pa.deoccupy(entry.TrackPointHint, dt.train_id); } catch { }
-                        }
-                        entry.TrackPointHint = cur;
-                        try { pa.occupy(cur, dt.train_id); } catch { }
-                    }
-                }
 
                 bool showVisuals = IsVisibleToLocal(dt, entry, headPos, localTrain, cam);
 
@@ -425,6 +408,9 @@ namespace ElectricTrainsLan.Game
 
                     Rigidbody rb = dt.wagon[i];
                     if (rb == null) continue;
+
+                    if (to.Wagons[i].Cargo != 0 && rb.transform.childCount > 0)
+                        LanManager.ApplyCargo(rb.transform.GetChild(0), to.Wagons[i].Cargo);
 
                     bool localCollided = dt.wagon_collided != null && i < dt.wagon_collided.Length && dt.wagon_collided[i];
                     bool hostCollided = from.WagonCollided != null && i < from.WagonCollided.Length && from.WagonCollided[i];
@@ -576,7 +562,6 @@ namespace ElectricTrainsLan.Game
                     dt.train_hidden = true;
                     SetAiColliderDisabled(entry);
                     ClearClientDummyBlocks(dt.train_id);
-                    entry.TrackPointHint = -1;
                     if (dt.wagon != null)
                     {
                         int count = Mathf.Min(dt.Real_wagon_count, dt.wagon.Length);
@@ -780,6 +765,7 @@ namespace ElectricTrainsLan.Game
                     break;
                 }
 
+                LanManager.ApplyCargo(gw.VisualGo.transform, snap.Wagons[i].Cargo);
                 gw.Container.SetPositionAndRotation(snap.Wagons[i].Position, snap.Wagons[i].Rotation);
                 dt.wagon[i] = gw.Body;
                 dt.wagon_parent[i] = gw.VisualGo;
@@ -848,6 +834,7 @@ namespace ElectricTrainsLan.Game
 
                 transforms[i] = new WagonTransform
                 {
+                    Cargo = LanManager.GetCargo(rb),
                     Position = rb.transform.position,
                     Rotation = rb.transform.rotation
                 };

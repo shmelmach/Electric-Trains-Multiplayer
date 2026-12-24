@@ -20,139 +20,8 @@ namespace ElectricTrainsLan.Game
         private GUIStyle nameStyle;
         private GUIStyle shadowStyle;
         private static readonly MaterialPropertyBlock SharedPropBlock = new MaterialPropertyBlock();
-        private readonly Dictionary<int, int> ghostTrackPointHints = new Dictionary<int, int>();
         private readonly List<Vector3> scanGhostCenters = new List<Vector3>();
         private readonly List<float> scanGhostHalfLens = new List<float>();
-        private float nextBlockOccupyAt;
-
-        public static int FindNearestTrackPoint(PathAnalizer pa, Vector3 pos, int hint)
-        {
-            if (pa == null || pa.points == null || pa.points.Length == 0) return -1;
-            Vector3[] pts = pa.points;
-            int len = pts.Length;
-
-            if (hint >= 0 && hint < len)
-            {
-                int start = Mathf.Max(0, hint - 30);
-                int end = Mathf.Min(len - 1, hint + 30);
-                int bestLocal = -1;
-                float bestLocalSq = 900f; // 30m
-                for (int i = start; i <= end; i++)
-                {
-                    float sq = (pts[i] - pos).sqrMagnitude;
-                    if (sq < bestLocalSq)
-                    {
-                        bestLocalSq = sq;
-                        bestLocal = i;
-                    }
-                }
-                if (bestLocal >= 0) return bestLocal;
-            }
-
-            int best = -1;
-            float bestSq = float.MaxValue;
-            for (int i = 0; i < len; i++)
-            {
-                float sq = (pts[i] - pos).sqrMagnitude;
-                if (sq < bestSq)
-                {
-                    bestSq = sq;
-                    best = i;
-                }
-            }
-            return bestSq <= 400f ? best : -1;
-        }
-
-        public static void ClearVirtualTrainBlocks(int trainId)
-        {
-            PathAnalizer pa = PathAnalizer.PA;
-            if (pa == null) return;
-            if (pa.blocks != null)
-            {
-                for (int i = 0; i < pa.blocks.Length; i++)
-                {
-                    if (pa.blocks[i] == trainId) pa.blocks[i] = -1;
-                }
-            }
-            if (pa.blocks_reserve != null)
-            {
-                for (int i = 0; i < pa.blocks_reserve.Length; i++)
-                {
-                    if (pa.blocks_reserve[i] == trainId) pa.blocks_reserve[i] = -1;
-                }
-            }
-            if (pa.paths != null)
-            {
-                for (int i = 0; i < pa.paths.Length; i++)
-                {
-                    if (pa.paths[i] == trainId) pa.paths[i] = -1;
-                }
-            }
-            if (pa.paths_reserve != null)
-            {
-                for (int i = 0; i < pa.paths_reserve.Length; i++)
-                {
-                    if (pa.paths_reserve[i] == trainId) pa.paths_reserve[i] = -1;
-                }
-            }
-        }
-
-        public void UpdateHostBlockOccupation()
-        {
-            float now = Time.realtimeSinceStartup;
-            if (now < nextBlockOccupyAt) return;
-            nextBlockOccupyAt = now + 0.2f;
-
-            PathAnalizer pa = PathAnalizer.PA;
-            if (pa == null || pa.points == null || pa.points.Length == 0) return;
-
-            foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
-            {
-                GhostTrain g = kv.Value;
-                if (g == null || !g.IsAlive) continue;
-                Vector3 headPos;
-                Quaternion headRot;
-                if (!g.TryGetHeadTransform(out headPos, out headRot)) continue;
-
-                int virtualId = 20000 + g.PlayerId * 100 + g.TrainSlot;
-                OccupyPointForGhost(pa, virtualId, headPos, 0);
-
-                Vector3 tailPos;
-                Quaternion tailRot;
-                if (g.WagonCount > 1 && g.TryGetWagonTransform(g.WagonCount - 1, out tailPos, out tailRot))
-                {
-                    OccupyPointForGhost(pa, virtualId, tailPos, 1);
-                    if (g.WagonCount > 3)
-                    {
-                        Vector3 midPos;
-                        Quaternion midRot;
-                        if (g.TryGetWagonTransform(g.WagonCount / 2, out midPos, out midRot))
-                        {
-                            OccupyPointForGhost(pa, virtualId, midPos, 2);
-                        }
-                    }
-                }
-            }
-        }
-
-        private void OccupyPointForGhost(PathAnalizer pa, int virtualId, Vector3 pos, int subSlot)
-        {
-            int key = virtualId * 4 + subSlot;
-            int hint;
-            if (!ghostTrackPointHints.TryGetValue(key, out hint)) hint = -1;
-            int cur = FindNearestTrackPoint(pa, pos, hint);
-            if (cur < 0) return;
-
-            if (hint >= 0 && hint != cur && pa.points_block != null &&
-                hint < pa.points_block.Length && cur < pa.points_block.Length &&
-                pa.points_block[hint] != pa.points_block[cur])
-            {
-                try { pa.deoccupy(hint, virtualId); } catch { }
-            }
-            ghostTrackPointHints[key] = cur;
-            try { pa.occupy(cur, virtualId); } catch { }
-        }
-
         public bool TryGetGhost(int playerId, byte slot, out GhostTrain ghost)
         {
             return ghosts.TryGetValue(playerId * 1000 + slot, out ghost) && ghost != null && ghost.IsAlive;
@@ -258,40 +127,23 @@ namespace ElectricTrainsLan.Game
 
             if (snapshot.TrainSlot == 0 && snapshot.Wagons.Length > 0)
             {
-                RemoveOverlappingParkedGhost(snapshot.PlayerId, snapshot.Wagons[0].Position, snapshot.TrainName, snapshot.Wagons.Length);
+                RemoveOverlappingParkedGhost(snapshot);
             }
         }
 
-        private void RemoveOverlappingParkedGhost(int playerId, Vector3 headPos, string trainName, int wagonCount)
+        private void RemoveOverlappingParkedGhost(PlayerSnapshot snapshot)
         {
-            List<int> toRemove = null;
-            foreach (KeyValuePair<int, GhostTrain> kv in ghosts)
+            List<byte> obsolete = null;
+            foreach (var g in ghosts.Values)
             {
-                GhostTrain g = kv.Value;
-                if (g == null || g.PlayerId != playerId) continue;
-                if (g.TrainSlot < 1) continue;
-                if (g.WagonCount != wagonCount) continue;
-                if (!string.IsNullOrEmpty(trainName) && !string.IsNullOrEmpty(g.CurrentTrainName) &&
-                    !string.Equals(g.CurrentTrainName, trainName, System.StringComparison.Ordinal))
-                {
-                    continue;
-                }
-                Vector3 gPos;
-                Quaternion gRot;
-                if (g.TryGetHeadTransform(out gPos, out gRot) && (gPos - headPos).sqrMagnitude < 4f)
-                {
-                    if (toRemove == null) toRemove = new List<int>();
-                    g.Dispose();
-                    toRemove.Add(kv.Key);
-                }
+                if (g == null || g.PlayerId != snapshot.PlayerId || g.TrainSlot == 0) continue;
+                if (!LanManager.ContainsCars(snapshot, g.WagonCount, i =>
+                    g.TryGetWagonTransform(i, out var pos, out _) ? pos : Vector3.positiveInfinity)) continue;
+                if (obsolete == null) obsolete = new List<byte>();
+                obsolete.Add(g.TrainSlot);
             }
-            if (toRemove != null)
-            {
-                for (int i = 0; i < toRemove.Count; i++)
-                {
-                    ghosts.Remove(toRemove[i]);
-                }
-            }
+            if (obsolete != null)
+                foreach (byte slot in obsolete) RemoveSlot(snapshot.PlayerId, slot);
         }
 
         public void DisarmCollidersNear(MainTrain local)
@@ -325,35 +177,7 @@ namespace ElectricTrainsLan.Game
             float best = maxScanDist;
             const float maxLatSq = 2.4f * 2.4f;
 
-            // 1. Straight-ahead ray check matching CheckPathFreeDistanceByRay orientation.
-            if (local.wagon_pos != null && local.wagon_pos_2 != null &&
-                local.wagon_pos.Length > 0 && local.wagon_pos_2.Length > 0)
-            {
-                Vector3 rayOrigin = local.wagon_pos[0];
-                Vector3 rayVec = local.wagon_pos[0] - local.wagon_pos_2[0];
-                float rayVecLen = rayVec.magnitude;
-                if (rayVecLen > 0.001f)
-                {
-                    Vector3 rayDir = rayVec / rayVecLen;
-                    float firstAxis = (local.first_axis_distance != null && local.first_axis_distance.Length > 0)
-                        ? local.first_axis_distance[0]
-                        : 0f;
-                    for (int g = 0; g < gCount; g++)
-                    {
-                        float halfLen = scanGhostHalfLens[g];
-                        Vector3 diff = scanGhostCenters[g] - rayOrigin;
-                        float proj = Vector3.Dot(diff, rayDir);
-                        if (proj < -halfLen || proj > maxScanDist + halfLen) continue;
-                        float latSq = (diff - rayDir * proj).sqrMagnitude;
-                        if (latSq <= maxLatSq)
-                        {
-                            float d = Mathf.Max(0f, proj - halfLen - firstAxis);
-                            if (d < best) best = d;
-                        }
-                    }
-                }
-            }
-
+            // Follow only the selected route. A tangent can cross a neighbouring track.
             // 2. Spline-segment scan starting with [local.pos -> pa.points[local.cur]].
             int cur = local.cur;
             int inc = local.increment != 0 ? local.increment : 1;
@@ -414,7 +238,6 @@ namespace ElectricTrainsLan.Game
             {
                 if (ghost != null)
                 {
-                    ClearVirtualTrainBlocks(20000 + playerId * 100 + trainSlot);
                     ghost.Dispose();
                 }
                 ghosts.Remove(key);
@@ -436,7 +259,6 @@ namespace ElectricTrainsLan.Game
             {
                 if (kv.Value != null && kv.Value.PlayerId == playerId)
                 {
-                    ClearVirtualTrainBlocks(20000 + kv.Value.PlayerId * 100 + kv.Value.TrainSlot);
                     kv.Value.Dispose();
                     toRemove.Add(kv.Key);
                 }
@@ -454,13 +276,10 @@ namespace ElectricTrainsLan.Game
             {
                 if (ghost != null)
                 {
-                    ClearVirtualTrainBlocks(20000 + ghost.PlayerId * 100 + ghost.TrainSlot);
                     ghost.Dispose();
                 }
             }
             ghosts.Clear();
-            ghostTrackPointHints.Clear();
-            nextBlockOccupyAt = 0f;
 
             foreach (GameObject marker in mapMarkers.Values)
             {

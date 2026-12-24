@@ -6,6 +6,9 @@ namespace ElectricTrainsLan.Game
     {
         public Vector3 Position;
         public Quaternion Rotation;
+        public byte Cargo;
+        public byte Boom, Reload;
+        public Quaternion[] Wheels;
     }
 
     /// <summary>
@@ -30,8 +33,6 @@ namespace ElectricTrainsLan.Game
         public bool RailCleanerActive;
         public bool GrinderActive;
         public bool SnowplowActive;
-        public float TrackRepairAnim;
-        public float TrackReloadAnim = 1f;
         public float SnowplowAnim;
         public float DoorAnim;
         public sbyte StationSide;
@@ -58,6 +59,7 @@ namespace ElectricTrainsLan.Game
         public int BornWagonCount;
         public string[] WagonSourceNames;
         public int[] WagonTextureVersions;
+        public byte[] WagonCargo;
         public int Cur;
         public int Increment;
         public Vector3 Pos;

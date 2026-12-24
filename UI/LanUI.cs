@@ -48,6 +48,7 @@ namespace ElectricTrainsLan
         private Texture2D panelTexture;
         private Texture2D lineTexture;
         private string localAddresses = "";
+        internal string LocalAddresses => localAddresses;
 
         private void Awake()
         {
@@ -69,6 +70,12 @@ namespace ElectricTrainsLan
         private void Update()
         {
             if (!initialized) Initialize();
+
+            if (controls.CTRL == null)
+            {
+                CloseOverlay();
+                return;
+            }
 
             if (Input.GetKeyDown(KeyCode.F8))
             {
@@ -108,6 +115,7 @@ namespace ElectricTrainsLan
         public void CloseOverlay()
         {
             if (!OverlayOpen) return;
+            pendingAction = ActionNone;
             OverlayOpen = false;
             RestoreGameInput();
             RestoreCursor();
@@ -119,6 +127,13 @@ namespace ElectricTrainsLan
 
             if (OverlayOpen)
             {
+                var manager = LanManager.Instance;
+                if (manager != null)
+                {
+                    nameField = manager.PlayerName;
+                    portField = manager.Port.ToString();
+                    addressField = manager.JoinAddress;
+                }
                 savedLockMode = Cursor.lockState;
                 savedCursorVisible = Cursor.visible;
                 cursorSaved = true;

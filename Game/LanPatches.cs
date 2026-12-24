@@ -90,10 +90,6 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(controls), "addedTrainFromJSONGameobject");
         private static readonly FieldInfo CtrlAddTrainBtnField =
             AccessTools.Field(typeof(controls), "add_train_btn");
-        private static readonly MethodInfo CtrlCheckRayMethod =
-            AccessTools.Method(typeof(controls), "CheckPathFreeDistanceByRay");
-        private static readonly FieldInfo CtrlPathAnalizerField =
-            AccessTools.Field(typeof(controls), "pathanalizer");
         private static readonly HashSet<MainTrain> ActivatedBeforeStart = new HashSet<MainTrain>();
 
         internal static bool IsGamePaused(controls instance)
@@ -307,42 +303,55 @@ namespace ElectricTrainsLan.Game
             KeepUnpausedIfConnected(__instance, true);
         }
 
-        [HarmonyPostfix]
-        [HarmonyPatch(typeof(controls), "CheckPathFreeDistanceByRay")]
-        private static void CheckPathFreeDistanceByRayPostfix(controls __instance, ref float __result)
-        {
-            LanManager manager = LanManager.Instance;
-            if (manager == null || !manager.IsConnected || __instance == null || __instance.train == null) return;
-            float ghostDist = manager.GetNearestGhostTrackDistance(__instance.train);
-            if (ghostDist < __result)
-            {
-                __result = ghostDist;
-            }
-        }
-
         private static float RefreshAddTrainFreeDistance(controls ctrl)
         {
-            if (ctrl == null || ctrl.train == null) return 0f;
-            float dist = CtrlFreeDistanceField != null ? (float)CtrlFreeDistanceField.GetValue(ctrl) : 0f;
-            PathAnalizer pa = CtrlPathAnalizerField != null
-                ? (CtrlPathAnalizerField.GetValue(ctrl) as PathAnalizer)
-                : PathAnalizer.PA;
-            if (pa == null) pa = PathAnalizer.PA;
-            if (pa != null && pa.points != null && ctrl.train.next_block_point >= 0 &&
-                ctrl.train.next_block_point < pa.points.Length && CtrlCheckRayMethod != null)
+            MainTrain train = ctrl != null ? ctrl.train : null;
+            PathAnalizer pa = PathAnalizer.PA;
+            if (train == null || pa == null || pa.points == null || CtrlFreeDistanceField == null) return 0f;
+            GameObject preview = CtrlAddedTrainGoField?.GetValue(ctrl) as GameObject;
+            float limit = LanManager.Instance.GetNearestGhostTrackDistance(train);
+            Vector3 origin = train.pos;
+            int cur = train.cur, inc = train.increment;
+            float distance = 0f;
+            // The game places the new train along these same segments, two metres ahead.
+            for (int step = 0; step < 400 && distance < limit; step++)
             {
-                try
+                if (cur < 0 || cur >= pa.points.Length) break;
+                Vector3 segment = pa.points[cur] - origin;
+                float length = segment.magnitude;
+                if (length > 0.001f)
                 {
-                    float blockDist = Vector3.Distance(ctrl.train.pos, pa.points[ctrl.train.next_block_point]) - 1.5f;
-                    float rayHigh = (float)CtrlCheckRayMethod.Invoke(ctrl, new object[] { 3f });
-                    float rayLow = (float)CtrlCheckRayMethod.Invoke(ctrl, new object[] { 0.5f });
-                    dist = Mathf.Min(blockDist, Mathf.Min(rayHigh, rayLow)) - 8f;
-                    if (CtrlFreeDistanceField != null) CtrlFreeDistanceField.SetValue(ctrl, dist);
+                    foreach (float height in SpawnRayHeights)
+                    {
+                        var hits = Physics.RaycastAll(origin + Vector3.up * height, segment / length,
+                            length, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+                        foreach (var hit in hits)
+                        {
+                            Rigidbody body = hit.rigidbody;
+                            if (body == null || (preview != null && body.transform.IsChildOf(preview.transform))) continue;
+                            TrainCollisionMain tc = body.GetComponent<TrainCollisionMain>();
+                            if (tc == null || (tc.mtcur == train && tc.collision_type == 0)) continue;
+                            if (train.wagon != null && System.Array.IndexOf(train.wagon, body, 0,
+                                Mathf.Min(train.Real_wagon_count, train.wagon.Length)) >= 0) continue;
+                            limit = Mathf.Min(limit, distance + hit.distance);
+                        }
+                    }
+                    distance += length;
                 }
-                catch { }
+                if (cur == train.next_block_point && distance > 0.01f ||
+                    pa.station_border != null && cur < pa.station_border.Length && pa.station_border[cur] == -10) break;
+                origin = pa.points[cur];
+                pa.get_next_point(cur, inc, out int next, out int nextInc);
+                if (next == cur) break;
+                cur = next;
+                inc = nextInc;
             }
-            return dist;
+            float free = Mathf.Max(0f, Mathf.Min(distance, limit) - 3.5f);
+            CtrlFreeDistanceField.SetValue(ctrl, free);
+            return free;
         }
+
+        private static readonly float[] SpawnRayHeights = { 0.5f, 3f };
 
         private static bool DoesPreviewFit(controls ctrl, GameObject previewGo)
         {
@@ -410,6 +419,7 @@ namespace ElectricTrainsLan.Game
         private static System.Collections.IEnumerator WrapAddTrainCoroutine(controls ctrl, System.Collections.IEnumerator inner)
         {
             if (inner == null) yield break;
+            RefreshAddTrainFreeDistance(ctrl);
 
             bool firstStep = true;
             while (true)
@@ -596,6 +606,52 @@ namespace ElectricTrainsLan.Game
             }
         }
 
+        // The game caches the original level train in Start. LAN can replace it after loading.
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(switch_detect), "Update")]
+        private static void UseActiveTrainForSwitch(ref int ___train_id)
+        {
+            if (LanManager.Instance?.IsConnected == true && controls.CTRL != null && controls.CTRL.train != null)
+                ___train_id = controls.CTRL.train.train_id;
+        }
+
+        // Both indicators read the branch reservation directly, bypassing the game's
+        // normal owner check. Filter only that display read, never the actual reservation.
+        private static int VisibleReservation(int[] reservations, int index)
+        {
+            int id = reservations[index];
+            if (id >= 0 && LanManager.Instance?.IsConnected == true && controls.CTRL != null &&
+                controls.CTRL.train != null && controls.CTRL.train.train_id == id) return -1;
+            return id;
+        }
+
+        private static IEnumerable<CodeInstruction> FilterBranchReservation(IEnumerable<CodeInstruction> instructions,
+            System.Type owner)
+        {
+            FieldInfo reservations = AccessTools.Field(owner, "paths_reserve");
+            FieldInfo info = AccessTools.Field(owner, "switch_info");
+            var code = new List<CodeInstruction>(instructions);
+            for (int i = 6; i < code.Count; i++)
+            {
+                if (code[i].opcode != System.Reflection.Emit.OpCodes.Ldelem_I4 ||
+                    !code[i - 5].LoadsField(reservations) || !code[i - 3].LoadsField(info) ||
+                    !code[i - 2].LoadsConstant(5) || code[i - 1].opcode != System.Reflection.Emit.OpCodes.Ldelem_I4) continue;
+                code[i].opcode = System.Reflection.Emit.OpCodes.Call;
+                code[i].operand = AccessTools.Method(typeof(LanPatches), nameof(VisibleReservation));
+            }
+            return code;
+        }
+
+        [HarmonyTranspiler]
+        [HarmonyPatch(typeof(switch_detect), "Update")]
+        private static IEnumerable<CodeInstruction> SwitchDisplay(IEnumerable<CodeInstruction> instructions)
+            => FilterBranchReservation(instructions, typeof(switch_detect));
+
+        [HarmonyTranspiler]
+        [HarmonyPatch(typeof(controls), "Update")]
+        private static IEnumerable<CodeInstruction> SignalDisplay(IEnumerable<CodeInstruction> instructions)
+            => FilterBranchReservation(instructions, typeof(controls));
+
         // ------------------------------------------------------------------ Switch sync
 
         [HarmonyPostfix]
@@ -710,6 +766,86 @@ namespace ElectricTrainsLan.Game
             {
                 __result = EmptyCoroutine();
             }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(MainTrain), "connect")]
+        private static void BeforeCoupling(MainTrain __instance, out Vector3[] __state)
+        {
+            __state = null;
+            if (LanManager.Instance == null || !LanManager.Instance.IsConnected ||
+                __instance.collision_gameobject == null || controls.CTRL == null || controls.CTRL.train != __instance) return;
+            var tc = __instance.collision_gameobject.GetComponent<TrainCollisionMain>();
+            FreeTrain ft = tc != null ? tc.ftcur : null;
+            if (ft == null || ft.wagon == null || ft.Real_wagon_count <= 0 ||
+                ft.Real_wagon_count > ft.wagon.Length) return;
+            var positions = new Vector3[ft.Real_wagon_count];
+            for (int i = 0; i < positions.Length; i++)
+            {
+                if (ft.wagon[i] == null) return;
+                Transform body = ft.wagon[i].transform;
+                positions[i] = body.childCount > 0 ? body.GetChild(0).position : body.position;
+            }
+            __state = positions;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(MainTrain), "connect")]
+        private static void AfterCoupling(bool __result, Vector3[] __state)
+        {
+            if (__result && __state != null) LanManager.Instance?.SendCoupling(__state);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(rotation_switch), "Rotate_To_Next_Line_Start")]
+        private static void TurntablePostfix()
+        {
+            var manager = LanManager.Instance;
+            if (manager != null && manager.Mode == LanManager.LanMode.Host) manager.SyncTurntable(false);
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(rotation_switch), "Rotate_To_Next_Line_Start")]
+        private static bool TurntablePrefix(float increment)
+        {
+            return LanManager.Instance == null || LanManager.Instance.AllowTurntable(increment);
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(rotation_switch), "OnTriggerStay")]
+        private static bool TurntableTriggerPrefix(Collider other)
+        {
+            return LanManager.Instance == null || !LanManager.Instance.IsConnected ||
+                other == null || other.GetComponentInParent<GhostWagonRef>() == null;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrackRoughnessObj), "GrindPoints")]
+        private static void GrindPostfix(TrackRoughnessObj __instance, Vector3 pos_1, Vector3 pos_2, bool __result)
+        {
+            if (__result) LanManager.Instance?.ReportWork(__instance, pos_1, pos_2, -1);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrackRoughnessObj), "SetPointsToFound")]
+        private static void FindPostfix(TrackRoughnessObj __instance, Vector3 inbetweenPos, float searchDist,
+            int _finderType, bool __result)
+        {
+            if (__result) LanManager.Instance?.ReportWork(__instance, inbetweenPos, new Vector3(searchDist, 0, 0), _finderType);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrackRoughnessObj), "CheckIfFullyFound")]
+        private static void DiscoveryTimerPostfix(ref System.Collections.IEnumerator __result)
+        {
+            if (LanManager.Instance?.Mode == LanManager.LanMode.Client) __result = EmptyCoroutine();
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrackRoughnessObj), "CheckAllRoughnessAreLower")]
+        private static void GrindingTimerPostfix(ref System.Collections.IEnumerator __result)
+        {
+            if (LanManager.Instance?.Mode == LanManager.LanMode.Client) __result = EmptyCoroutine();
         }
 
         [HarmonyPostfix]
