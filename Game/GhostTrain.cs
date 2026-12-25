@@ -117,6 +117,7 @@ namespace ElectricTrainsLan.Game
 
         public uint NetworkId { get; private set; }
         public float CurrentSpeed { get; private set; }
+        internal bool FlipMapMarker { get; private set; }
         public bool Collided { get; private set; }
         public bool Switchable { get; private set; }
         public bool AccessOpen { get; private set; } = true;
@@ -419,10 +420,37 @@ namespace ElectricTrainsLan.Game
             }
 
             PlayerSnapshot latest;
-            if (buffer.TryGetLatest(out latest) && latest.Wagons != null &&
-                snapshot.Wagons.Length != latest.Wagons.Length)
+            // The game attaches its map arrow to the leading rigidbody, whereas LAN
+            // transmits the visual child. Its forward axis may be reversed independently.
+            bool reset = !buffer.TryGetLatest(out latest) || latest.Wagons == null ||
+                snapshot.Wagons.Length != latest.Wagons.Length || snapshot.Reversed != latest.Reversed;
+            if (!reset)
+            {
+                var head = snapshot.Wagons[0];
+                Vector3 travel = head.Position - latest.Wagons[0].Position;
+                float dt = Mathf.Max(0f, snapshot.SenderTime - latest.SenderTime);
+                float expected = Mathf.Max(latest.Speed, snapshot.Speed) * dt;
+                float maxStep = 12f + expected * 1.5f;
+                // A transfer, recovery or a new head at the far end of the consist
+                // must not sweep the intervening tracks with interpolated colliders.
+                reset = !snapshot.Collided && travel.sqrMagnitude > maxStep * maxStep;
+                if (!reset && TrainSlot == 0 && !snapshot.Collided && snapshot.Speed > 0.01f &&
+                    dt > 0f && travel.sqrMagnitude > 0.000001f)
+                {
+                    // Native wagons travel along local -Z. Ignore sideways corrections.
+                    float alignment = Vector3.Dot(travel.normalized, head.Rotation * Vector3.forward);
+                    if (Mathf.Abs(alignment) > 0.7f) FlipMapMarker = alignment > 0f;
+                }
+            }
+            if (reset)
             {
                 buffer.Clear();
+                FlipMapMarker = snapshot.Reversed;
+                foreach (var wagon in wagons)
+                {
+                    wagon.HasPrevPos = false;
+                    wagon.Velocity = Vector3.zero;
+                }
             }
             float now = Time.realtimeSinceStartup;
             float senderTime = snapshot.SenderTime > 0f ? snapshot.SenderTime : now;
@@ -758,6 +786,7 @@ namespace ElectricTrainsLan.Game
 
             int count = Mathf.Min(wagons.Count, Mathf.Min(from.Wagons.Length, to.Wagons.Length));
             float clampedT = Mathf.Clamp01(t);
+            if (Mathf.Abs(to.Speed) <= 0.01f) t = clampedT;
             for (int i = 0; i < count; i++)
             {
                 GhostWagon wagon = wagons[i];
@@ -770,7 +799,7 @@ namespace ElectricTrainsLan.Game
 
                 Vector3 prevPos = wagon.Container.position;
                 float dtFrame = Time.deltaTime;
-                if (dtFrame > 0.0001f)
+                if (wagon.HasPrevPos && dtFrame > 0.0001f)
                 {
                     wagon.Velocity = (position - prevPos) / dtFrame;
                 }

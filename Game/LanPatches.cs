@@ -90,6 +90,7 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(controls), "addedTrainFromJSONGameobject");
         private static readonly FieldInfo CtrlAddTrainBtnField =
             AccessTools.Field(typeof(controls), "add_train_btn");
+        private static readonly Dictionary<DummyTrain, float> RecentReversals = new Dictionary<DummyTrain, float>();
         private static readonly HashSet<MainTrain> ActivatedBeforeStart = new HashSet<MainTrain>();
 
         internal static bool IsGamePaused(controls instance)
@@ -106,6 +107,7 @@ namespace ElectricTrainsLan.Game
         internal static void ClearSwitchTracking()
         {
             ActivatedBeforeStart.Clear();
+            RecentReversals.Clear();
         }
 
         internal static void EnsureMainTrainRuntimeRefs(MainTrain mt)
@@ -1093,6 +1095,65 @@ namespace ElectricTrainsLan.Game
         }
 
         [HarmonyPrefix]
+        [HarmonyPatch(typeof(DummyTrain), "ask_reverse_action")]
+        private static bool AskReversePrefix(DummyTrain __instance) => HandleAiRequest(__instance, true);
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(DummyTrain), "ask_stop_action")]
+        private static bool AskStopPrefix(DummyTrain __instance) => HandleAiRequest(__instance, false);
+
+        private static bool HandleAiRequest(DummyTrain train, bool reverse)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || manager.Mode != LanManager.LanMode.Client) return true;
+            manager.SendAiCommand(train, reverse);
+            return false;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(DummyTrain), "reverse")]
+        private static bool DummyReversePrefix(DummyTrain __instance, out bool __state)
+        {
+            __state = __instance.reversed;
+            LanManager manager = LanManager.Instance;
+            // Save loading uses the native reversal to restore wagon IDs and the route.
+            return manager == null || manager.Mode != LanManager.LanMode.Client || !manager.IsLevelReady;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(DummyTrain), "reverse")]
+        private static void DummyReversePostfix(DummyTrain __instance, bool __state)
+        {
+            LanManager manager = LanManager.Instance;
+            if (manager == null || manager.Mode != LanManager.LanMode.Host || !manager.IsLevelReady ||
+                __state == __instance.reversed || __instance.train_collided || __instance.wagon == null) return;
+            MarkAiReversal(__instance);
+            // The body now starts at the other axle. A stale velocity here feeds the next
+            // physics step and can turn a stationary contact into a crash.
+            int count = Mathf.Min(__instance.Real_wagon_count, __instance.wagon.Length);
+            for (int i = 0; i < count; i++)
+            {
+                if (__instance.wagon_vel != null && i < __instance.wagon_vel.Length)
+                    __instance.wagon_vel[i] = Vector3.zero;
+                Rigidbody rb = __instance.wagon[i];
+                if (rb == null || rb.isKinematic) continue;
+                rb.velocity = Vector3.zero;
+                rb.angularVelocity = Vector3.zero;
+            }
+            Physics.SyncTransforms();
+        }
+
+        internal static void MarkAiReversal(DummyTrain train)
+        {
+            RecentReversals[train] = Time.fixedTime + Mathf.Max(0.35f, 3f * Time.fixedDeltaTime);
+        }
+
+        private static bool JustReversed(DummyTrain train)
+        {
+            return train != null && RecentReversals.TryGetValue(train, out float until) && Time.fixedTime <= until;
+        }
+
+        [HarmonyPrefix]
         [HarmonyPatch(typeof(DummyTrain), "FixedUpdate")]
         private static bool DummyFixedUpdatePrefix(DummyTrain __instance)
         {
@@ -1254,6 +1315,34 @@ namespace ElectricTrainsLan.Game
             HandleCollisionPost(__instance, col, __state);
         }
 
+        private static float TrainSpeed(TrainCollisionMain tc)
+        {
+            if (tc.collision_type == 2 && tc.dt != null) return Mathf.Abs(tc.dt.speed);
+            if (tc.collision_type == 0 && tc.mtcur != null) return Mathf.Abs(tc.mtcur.speed);
+            if (tc.collision_type == 1 && tc.ftcur != null) return Mathf.Abs(tc.ftcur.speed);
+            return float.PositiveInfinity;
+        }
+
+        private static Vector3 TrainVelocity(TrainCollisionMain tc, Vector3 fallback)
+        {
+            Vector3[] directions;
+            float speed;
+            if (tc.collision_type == 0 && tc.mtcur != null)
+            {
+                directions = tc.mtcur.wagon_dir;
+                speed = tc.mtcur.speed * tc.mtcur.speed_sign;
+            }
+            else if (tc.collision_type == 1 && tc.ftcur != null)
+            {
+                directions = tc.ftcur.wagon_dir;
+                speed = tc.ftcur.speed;
+            }
+            else return fallback;
+            if (directions == null || tc.index < 0 || tc.index >= directions.Length ||
+                directions[tc.index].sqrMagnitude <= 0.0001f) return fallback;
+            return directions[tc.index].normalized * speed;
+        }
+
         private static bool HandleCollisionPre(TrainCollisionMain tc, Collision col, out bool wasCollided)
         {
             wasCollided = tc != null && tc.collided;
@@ -1262,40 +1351,20 @@ namespace ElectricTrainsLan.Game
             LanManager manager = LanManager.Instance;
             if (manager == null || !manager.IsConnected) return true;
 
+            bool isAi = tc.collision_type == 2 && tc.dt != null;
+            if (isAi && manager.Mode == LanManager.LanMode.Client) return false;
+
             GhostWagonRef ghostRef = col.gameObject.GetComponent<GhostWagonRef>();
             if (ghostRef != null && ghostRef.Owner != null)
             {
                 Rigidbody localRb = TcRbField != null ? (TcRbField.GetValue(tc) as Rigidbody) : tc.GetComponent<Rigidbody>();
                 Vector3 rbVel = localRb != null ? localRb.velocity : Vector3.zero;
-                Vector3 splineVel = rbVel;
-                if (tc.collision_type == 0 && tc.mtcur != null && tc.mtcur.wagon_dir != null &&
-                    tc.index >= 0 && tc.index < tc.mtcur.wagon_dir.Length && tc.mtcur.speed > 0.01f)
-                {
-                    Vector3 dir = tc.mtcur.wagon_dir[tc.index];
-                    if (dir.sqrMagnitude > 0.0001f)
-                    {
-                        splineVel = dir.normalized * (tc.mtcur.speed * tc.mtcur.speed_sign);
-                    }
-                }
-                else if (tc.collision_type == 1 && tc.ftcur != null && tc.ftcur.wagon_dir != null &&
-                    tc.index >= 0 && tc.index < tc.ftcur.wagon_dir.Length && tc.ftcur.speed > 0.01f)
-                {
-                    Vector3 dir = tc.ftcur.wagon_dir[tc.index];
-                    if (dir.sqrMagnitude > 0.0001f)
-                    {
-                        splineVel = dir.normalized * tc.ftcur.speed;
-                    }
-                }
-
+                Vector3 splineVel = TrainVelocity(tc, rbVel);
                 Vector3 ghostVel = ghostRef.Owner.GetWagonVelocity(ghostRef.WagonIndex);
                 Vector3 normal = col.contactCount > 0 ? col.GetContact(0).normal : (tc.transform.position - col.transform.position).normalized;
                 float signedClosing = Mathf.Max(
                     Vector3.Dot(ghostVel - splineVel, normal),
                     Vector3.Dot(ghostVel - rbVel, normal));
-                float relApproach = Mathf.Max(
-                    Mathf.Abs(Vector3.Dot(ghostVel - splineVel, normal)),
-                    Mathf.Abs(Vector3.Dot(ghostVel - rbVel, normal)));
-
                 float localSpeed = rbVel.magnitude;
                 if (tc.collision_type == 0 && tc.mtcur != null) localSpeed = Mathf.Max(localSpeed, tc.mtcur.speed);
                 else if (tc.collision_type == 1 && tc.ftcur != null) localSpeed = Mathf.Max(localSpeed, tc.ftcur.speed);
@@ -1338,34 +1407,54 @@ namespace ElectricTrainsLan.Game
                     ForceDerailLocalWagon(tc, col);
                     return true;
                 }
-                else if (tc.collision_type == 2 && tc.dt != null && manager.Mode == LanManager.LanMode.Host)
+                if (isAi && manager.Mode == LanManager.LanMode.Host)
                 {
-                    if ((ghostRef.Owner.CurrentSpeed > 4.5f || tc.dt.speed > 4.5f) &&
-                        (relApproach > 4.5f || (ghostVel - rbVel).sqrMagnitude > 25f))
-                    {
+                    // Kinematic network wagons can move discontinuously. Only actual
+                    // approach along the contact normal should count as an impact.
+                    Vector3 aiVelocity = tc.dt.wagon_dir != null && tc.index >= 0 && tc.index < tc.dt.wagon_dir.Length
+                        ? tc.dt.wagon_dir[tc.index].normalized * (tc.dt.speed * tc.dt.speed_sign) : Vector3.zero;
+                    ghostVel = Vector3.ClampMagnitude(ghostVel, Mathf.Abs(ghostRef.Owner.CurrentSpeed));
+                    float closing = Vector3.Dot(ghostVel - aiVelocity, normal);
+                    if (closing > 4.5f && Mathf.Max(Mathf.Abs(tc.dt.speed), Mathf.Abs(ghostRef.Owner.CurrentSpeed)) > 4.5f)
                         tc.ForceCollideDummy();
-                    }
-                    return true;
+                    else if (closing > 0.05f && Vector3.Dot(aiVelocity, normal) < 0f)
+                        tc.dt.speed = 0f;
                 }
                 return false;
             }
 
-            if (manager.Mode == LanManager.LanMode.Client && (tc.collision_type == 0 || tc.collision_type == 1))
+            TrainCollisionMain otherTc = col.gameObject.GetComponent<TrainCollisionMain>();
+            if (otherTc == null)
             {
-                TrainCollisionMain otherTc = col.gameObject.GetComponent<TrainCollisionMain>();
-                if (otherTc != null && otherTc.dt != null && otherTc.dt.speed > 4.5f)
+                if (isAi && JustReversed(tc.dt) && Mathf.Abs(tc.dt.speed) <= 0.5f &&
+                    (col.rigidbody == null || col.rigidbody.velocity.sqrMagnitude < 0.25f)) return false;
+                return true;
+            }
+            bool otherAi = otherTc.collision_type == 2 && otherTc.dt != null;
+            if (!isAi && !otherAi) return true;
+            if ((isAi && JustReversed(tc.dt) || otherAi && JustReversed(otherTc.dt)) &&
+                TrainSpeed(tc) <= 4.5f && TrainSpeed(otherTc) <= 4.5f) return false;
+
+            if (manager.Mode == LanManager.LanMode.Client && otherAi &&
+                (tc.collision_type == 0 || tc.collision_type == 1) && !otherTc.dt.train_collided)
+            {
+                Rigidbody localRb = TcRbField != null ? (TcRbField.GetValue(tc) as Rigidbody) : tc.GetComponent<Rigidbody>();
+                Vector3 localVel = TrainVelocity(tc, localRb != null ? localRb.velocity : Vector3.zero);
+                Vector3 aiVel = otherTc.dt.wagon_dir != null && otherTc.index >= 0 && otherTc.index < otherTc.dt.wagon_dir.Length
+                    ? otherTc.dt.wagon_dir[otherTc.index].normalized * otherTc.dt.speed : Vector3.zero;
+                Vector3 normal = col.contactCount > 0 ? col.GetContact(0).normal : (tc.transform.position - col.transform.position).normalized;
+                float closing = Vector3.Dot(aiVel - localVel, normal);
+                if (closing <= 0.05f) return false;
+                if (closing <= 4.5f || Mathf.Max(TrainSpeed(tc), TrainSpeed(otherTc)) <= 4.5f)
                 {
-                    Rigidbody localRb = TcRbField != null ? (TcRbField.GetValue(tc) as Rigidbody) : tc.GetComponent<Rigidbody>();
-                    Vector3 localVel = localRb != null ? localRb.velocity : Vector3.zero;
-                    Vector3 aiVel = (otherTc.dt.wagon_vel != null && otherTc.index >= 0 && otherTc.index < otherTc.dt.wagon_vel.Length)
-                        ? otherTc.dt.wagon_vel[otherTc.index]
-                        : Vector3.zero;
-                    Vector3 normal = col.contactCount > 0 ? col.GetContact(0).normal : (tc.transform.position - col.transform.position).normalized;
-                    if (Mathf.Abs(Vector3.Dot(aiVel - localVel, normal)) > 4.5f)
+                    if (Vector3.Dot(localVel, normal) < 0f)
                     {
-                        ForceDerailLocalWagon(tc, col);
+                        if (tc.collision_type == 0 && tc.mtcur != null) tc.mtcur.speed = 0f;
+                        if (tc.collision_type == 1 && tc.ftcur != null) tc.ftcur.speed = 0f;
                     }
+                    return false;
                 }
+                ForceDerailLocalWagon(tc, col);
             }
             return true;
         }

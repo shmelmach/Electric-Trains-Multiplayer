@@ -48,6 +48,7 @@ namespace ElectricTrainsLan
     public sealed class MultiplayerMenu : MonoBehaviour
     {
         private RectTransform freePlay, sidebar;
+        private Texture2D panelGradient;
         private Button freeButton, startButton, fewer, more, access;
         private bool accessOpen = true;
         private Text accessText, startLabel, localIp;
@@ -263,7 +264,16 @@ namespace ElectricTrainsLan
                 lan.StopSession("Подключение отменено");
                 return;
             }
-            if (Configure(true) && !lan.StartClient(accessOpen)) error = lan.StatusText;
+            if (!Configure(true)) return;
+            var menu = freePlay.GetComponent<FreePlay_Menu>();
+            if (menu == null || menu.trains?.train == null || menu.train < 0 ||
+                menu.train >= menu.trains.train.Length || !startButton.interactable)
+            {
+                error = "Выберите доступный поезд и окраску.";
+                return;
+            }
+            if (!lan.StartClient(accessOpen, menu.trains.train[menu.train].name, menu.train_color_number))
+                error = lan.StatusText;
         }
 
         private void LateUpdate()
@@ -373,6 +383,11 @@ namespace ElectricTrainsLan
             localIp.text = addresses[addressIndex];
         }
 
+        private void OnDestroy()
+        {
+            if (panelGradient != null) Destroy(panelGradient);
+        }
+
         private void BuildSidebar()
         {
             var lan = LanManager.Instance;
@@ -384,8 +399,23 @@ namespace ElectricTrainsLan
             sidebar = Box(transform, "Panel_Multiplayer", 0, 0, NetworkWidth, NetworkHeight);
             sidebar.SetSiblingIndex(freePlay.GetSiblingIndex() + 1);
             sidebar.anchorMin = sidebar.anchorMax = sidebar.pivot = Vector2.one;
-            sidebar.gameObject.AddComponent<Image>().color = new Color32(0, 66, 26, 255);
-            Tile("Header", 0, 0, 325, 89, new Color32(4, 36, 12, 255));
+            const int width = 129;
+            panelGradient = new Texture2D(width, 1, TextureFormat.RGBA32, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear
+            };
+            var colors = new Color32[width];
+            for (int x = 0; x < width; x++)
+            {
+                float distance = Mathf.Abs(2f * x / (width - 1) - 1f);
+                colors[x] = Color32.Lerp(new Color32(4, 88, 34, 255), new Color32(0, 39, 15, 255),
+                    Mathf.SmoothStep(0f, 1f, distance));
+            }
+            panelGradient.SetPixels32(colors);
+            panelGradient.Apply(false, true);
+            sidebar.gameObject.AddComponent<RawImage>().texture = panelGradient;
+            Tile("Header", 0, 0, 325, 89, new Color32(4, 17, 4, 166));
             Tile("Divider", 0, 0, 2, 537, new Color32(1, 28, 12, 255));
             var title = Label(sidebar, "Мультиплеер", 6, 0, 313, 89, 36, Gold, true, true);
             if (heading != null)

@@ -339,7 +339,7 @@ namespace ElectricTrainsLan.Game
 
                 TintMapMarker(marker, new Color(0.15f, 0.9f, 1f, 1f));
                 marker.transform.position = new Vector3(headPos.x, headPos.y + 40.5f, headPos.z);
-                marker.transform.rotation = headRot;
+                marker.transform.rotation = ghost.FlipMapMarker ? headRot * Quaternion.Euler(0f, 180f, 0f) : headRot;
                 marker.transform.localScale = cachedMainMarker.transform.localScale;
                 if (!marker.activeSelf) marker.SetActive(true);
             }

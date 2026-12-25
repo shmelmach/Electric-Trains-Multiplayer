@@ -14,6 +14,7 @@ namespace ElectricTrainsLan.Game
         public uint NetworkId;
         public string Name;
         public bool Active;
+        public bool Reversed;
         public bool Collided;
         public bool Headlights;
         public bool InsideLights;
@@ -22,6 +23,7 @@ namespace ElectricTrainsLan.Game
         public sbyte StationSide;
         public float Speed;
         public bool[] WagonCollided;
+        public bool[] WagonFlipped;
         public WagonTransform[] Wagons;
     }
 
@@ -41,6 +43,8 @@ namespace ElectricTrainsLan.Game
             public BoxCollider CachedCollider;
             public float DistToMainLimit = 1440000f;
             public bool ClientInitialized;
+            public bool SpawnAnnounced;
+            public bool ResetMotion = true;
             public bool HasLightState;
             public bool LastHeadlights;
             public bool LastInsideLights;
@@ -49,6 +53,7 @@ namespace ElectricTrainsLan.Game
             public Vector3 LastSentHeadPos;
             public byte LastSentFlags;
             public byte LastSentDoorAnim;
+            public bool LastSentMoving;
             public int LastSentWagons;
             public float LastSentAt;
         }
@@ -79,8 +84,6 @@ namespace ElectricTrainsLan.Game
         private readonly List<TrackedAi> list = new List<TrackedAi>();
         private readonly HashSet<string> sceneInitialAiNames =
             new HashSet<string>(StringComparer.Ordinal);
-        private readonly Dictionary<string, AiSpawnData> dynamicSpawns =
-            new Dictionary<string, AiSpawnData>(StringComparer.Ordinal);
         private readonly List<AiSpawnData> pendingSpawnBroadcasts = new List<AiSpawnData>();
 
         private bool initialSceneAiScanned;
@@ -90,13 +93,19 @@ namespace ElectricTrainsLan.Game
         private float nextFullSyncAt;
         private float lastClientApplyTime;
 
-        internal void CollectTrafficIds(Dictionary<int, int> ids)
+        internal void CollectTrafficIds(Dictionary<int, int> ids, LanManager audit, PathAnalizer pa)
         {
             foreach (var entry in list)
             {
                 var dt = entry.Train;
-                if (dt != null && dt.isActiveAndEnabled && !dt.train_hidden && dt.train_id > 0)
-                    ids[dt.train_id] = dt.train_id;
+                if (dt == null || !dt.isActiveAndEnabled || dt.train_hidden || dt.train_id <= 0) continue;
+                ids[dt.train_id] = dt.train_id;
+                if (audit != null && !dt.train_collided)
+                {
+                    audit.TrackConsist(pa, dt.train_id, dt.cur, dt.points_passed, dt.points_passed_cur,
+                        dt.points_passed_wagon_cur, dt.wagon_tc, dt.Real_wagon_count);
+                    audit.TrackAiRoute(pa, dt);
+                }
             }
         }
 
@@ -112,7 +121,6 @@ namespace ElectricTrainsLan.Game
             byName.Clear();
             list.Clear();
             sceneInitialAiNames.Clear();
-            dynamicSpawns.Clear();
             pendingSpawnBroadcasts.Clear();
             initialSceneAiScanned = false;
             nextDynamicPuppetId = 1;
@@ -137,6 +145,24 @@ namespace ElectricTrainsLan.Game
                 return true;
             }
             return false;
+        }
+
+        public bool TryGetCommandTarget(DummyTrain train, out uint networkId)
+        {
+            networkId = 0;
+            if (train == null || !byName.TryGetValue(train.name, out var entry) || entry.Train != train ||
+                !entry.Buffer.TryGetLatest(out var sample) || !sample.Active || sample.Collided) return false;
+            networkId = sample.NetworkId;
+            return true;
+        }
+
+        public void RunHostCommand(string name, uint networkId, bool reverse)
+        {
+            if (!byName.TryGetValue(name, out var entry) || entry.NetworkId != networkId) return;
+            DummyTrain train = entry.Train;
+            if (train == null || !train.isActiveAndEnabled || train.train_hidden || train.train_collided) return;
+            if (reverse) train.ask_reverse_action();
+            else train.ask_stop_action();
         }
 
         public bool TryMatchAiByHornPos(Vector3 pos, int soundIdx, out string aiName, out string soundName)
@@ -169,8 +195,17 @@ namespace ElectricTrainsLan.Game
 
         public List<AiSpawnData> GetAllDynamicSpawns()
         {
-            if (dynamicSpawns.Count == 0) return null;
-            return new List<AiSpawnData>(dynamicSpawns.Values);
+            // The original spawn is stale after travel, loading cargo or a reversal.
+            // Late joiners get the current consist, excluding removed and converted trains.
+            var result = new List<AiSpawnData>();
+            foreach (var entry in list)
+            {
+                var dt = entry.Train;
+                if (!entry.SpawnAnnounced || dt == null || !dt.isActiveAndEnabled || dt.train_hidden) continue;
+                var spawn = BuildAiSpawnData(entry.Name, dt, LanManager.Instance);
+                if (spawn != null) result.Add(spawn);
+            }
+            return result;
         }
 
         public List<AiTrainSample> CaptureHostBatch()
@@ -202,17 +237,33 @@ namespace ElectricTrainsLan.Game
             {
                 TrackedAi entry = list[i];
                 DummyTrain dt = entry.Train;
-                if (dt == null || dt.wagon == null || dt.Real_wagon_count <= 0) continue;
+                if (dt == null || dt.wagon == null || dt.Real_wagon_count <= 0 || dt.wagon.Length == 0)
+                {
+                    if ((entry.LastSentFlags & 1) != 0)
+                        batch.Add(new AiTrainSample { NetworkId = entry.NetworkId, Name = entry.Name, Active = false });
+                    entry.LastSentFlags = 0;
+                    entry.SpawnAnnounced = false;
+                    if (dt == null)
+                    {
+                        byName.Remove(entry.Name);
+                        list.RemoveAt(i--);
+                    }
+                    continue;
+                }
 
-                bool active = dt.enabled && !dt.train_hidden && dt.gameObject.activeInHierarchy;
+                bool active = dt.isActiveAndEnabled && !dt.train_hidden;
+                if (!active) entry.SpawnAnnounced = false;
+                if (dt.train_hidden && (entry.LastSentFlags & 1) != 0 && dt.train_id > 0 &&
+                    PathAnalizer.PA != null && dt.train_id != PathAnalizer.PA.blocker_id)
+                    LanManager.ClearTrainIdFromPathAnalizer(PathAnalizer.PA, dt.train_id);
                 if (active && dt.wagon[0] != null &&
                     (dt.made_from_maintrain || dt.train_id >= 200 || !sceneInitialAiNames.Contains(entry.Name)) &&
-                    !dynamicSpawns.ContainsKey(entry.Name))
+                    !entry.SpawnAnnounced)
                 {
                     AiSpawnData spawn = BuildAiSpawnData(entry.Name, dt, manager);
                     if (spawn != null)
                     {
-                        dynamicSpawns[entry.Name] = spawn;
+                        entry.SpawnAnnounced = true;
                         pendingSpawnBroadcasts.Add(spawn);
                     }
                 }
@@ -228,13 +279,15 @@ namespace ElectricTrainsLan.Game
                 if (dt.headlight_status) flags |= 4;
                 if (dt.insidelight_status) flags |= 8;
                 if (doorsStatus) flags |= 16;
+                if (dt.reversed) flags |= 32;
 
                 int count = active ? Mathf.Min(dt.Real_wagon_count, dt.wagon.Length) : 0;
                 Vector3 headPos = (active && count > 0 && dt.wagon[0] != null) ? dt.wagon[0].transform.position : Vector3.zero;
 
-                bool moving = active && (dt.speed > 0.01f || (headPos - entry.LastSentHeadPos).sqrMagnitude > 0.0001f);
+                bool hasSpeed = active && Mathf.Abs(dt.speed) > 0.01f;
+                bool moving = hasSpeed || (active && (headPos - entry.LastSentHeadPos).sqrMagnitude > 0.0001f);
                 bool changed = flags != entry.LastSentFlags || count != entry.LastSentWagons ||
-                    Mathf.Abs(doorAnimByte - entry.LastSentDoorAnim) > 1;
+                    hasSpeed != entry.LastSentMoving || Mathf.Abs(doorAnimByte - entry.LastSentDoorAnim) > 1;
 
                 if (!changed)
                 {
@@ -260,6 +313,7 @@ namespace ElectricTrainsLan.Game
                     NetworkId = entry.NetworkId,
                     Name = entry.Name,
                     Active = active,
+                    Reversed = dt.reversed,
                     Collided = dt.train_collided,
                     Headlights = dt.headlight_status,
                     InsideLights = dt.insidelight_status,
@@ -272,6 +326,7 @@ namespace ElectricTrainsLan.Game
                 if (active && count > 0)
                 {
                     sample.WagonCollided = new bool[count];
+                    sample.WagonFlipped = new bool[count];
                     sample.Wagons = new WagonTransform[count];
                     int actual = 0;
                     for (int w = 0; w < count; w++)
@@ -279,6 +334,8 @@ namespace ElectricTrainsLan.Game
                         Rigidbody rb = dt.wagon[w];
                         if (rb == null) break;
                         sample.WagonCollided[actual] = dt.wagon_collided != null && w < dt.wagon_collided.Length && dt.wagon_collided[w];
+                        sample.WagonFlipped[actual] = rb.transform.childCount > 0 &&
+                            Mathf.Abs(rb.transform.GetChild(0).localPosition.z) > 0.001f;
                         sample.Wagons[actual] = new WagonTransform
                         {
                             Cargo = LanManager.GetCargo(rb),
@@ -290,6 +347,7 @@ namespace ElectricTrainsLan.Game
                     if (actual < count)
                     {
                         Array.Resize(ref sample.WagonCollided, actual);
+                        Array.Resize(ref sample.WagonFlipped, actual);
                         Array.Resize(ref sample.Wagons, actual);
                     }
                 }
@@ -302,6 +360,7 @@ namespace ElectricTrainsLan.Game
                 entry.LastSentHeadPos = headPos;
                 entry.LastSentFlags = flags;
                 entry.LastSentDoorAnim = doorAnimByte;
+                entry.LastSentMoving = hasSpeed;
                 entry.LastSentWagons = sample.Wagons.Length;
                 entry.LastSentAt = now;
                 batch.Add(sample);
@@ -337,14 +396,21 @@ namespace ElectricTrainsLan.Game
                 }
 
                 if (entry.Train == null) continue;
+                if (!sample.Active && entry.DynamicWagons != null)
+                {
+                    RemovePuppet(entry);
+                    continue;
+                }
 
                 AiTrainSample prev;
                 if (entry.Buffer.TryGetLatest(out prev))
                 {
                     int prevCount = prev.Wagons != null ? prev.Wagons.Length : 0;
                     int curCount = sample.Wagons != null ? sample.Wagons.Length : 0;
-                    if (prevCount != curCount || prev.Active != sample.Active)
+                    if (prevCount != curCount || prev.Active != sample.Active || prev.Reversed != sample.Reversed ||
+                        prev.NetworkId != sample.NetworkId)
                     {
+                        entry.ResetMotion = true;
                         entry.Buffer.Clear();
                     }
                 }
@@ -384,7 +450,7 @@ namespace ElectricTrainsLan.Game
                     continue;
                 }
 
-                float posAlpha = Mathf.Clamp(alpha, 0f, 1.05f);
+                float posAlpha = Mathf.Clamp(alpha, 0f, Mathf.Abs(to.Speed) <= 0.01f ? 1f : 1.05f);
                 float rotAlpha = Mathf.Clamp01(alpha);
 
                 Vector3 headPos = posAlpha > 0f
@@ -426,7 +492,8 @@ namespace ElectricTrainsLan.Game
                     if (dt.wagon_dir != null && i < dt.wagon_dir.Length) dt.wagon_dir[i] = -(rot * Vector3.forward);
                     if (dt.wagon_vel != null && i < dt.wagon_vel.Length && Time.deltaTime > 0.0001f)
                     {
-                        dt.wagon_vel[i] = (pos - rb.transform.position) / Time.deltaTime;
+                        dt.wagon_vel[i] = entry.ResetMotion ? Vector3.zero :
+                            Vector3.ClampMagnitude((pos - rb.transform.position) / Time.deltaTime, Mathf.Abs(to.Speed));
                     }
 
                     if (hostCollided && !localCollided)
@@ -472,6 +539,7 @@ namespace ElectricTrainsLan.Game
                         rb.transform.SetPositionAndRotation(pos, rot);
                     }
                 }
+                entry.ResetMotion = false;
 
                 if (showVisuals)
                 {
@@ -539,6 +607,52 @@ namespace ElectricTrainsLan.Game
             }
         }
 
+        // Native reverse swaps the wagon indices and moves each rigidbody's origin to
+        // the opposite axle. Mirror only that geometry, never its route or AI coroutines.
+        private static void AlignWagonOrder(TrackedAi entry, AiTrainSample sample)
+        {
+            DummyTrain dt = entry.Train;
+            int n = dt.Real_wagon_count;
+            if (n <= 0 || dt.wagon == null || dt.wagon.Length < n || dt.wagon_tc == null ||
+                dt.wagon_tc.Length < n || dt.wagon_parent == null || dt.wagon_parent.Length < n) return;
+            if (dt.reversed != sample.Reversed)
+            {
+                LanPatches.MarkAiReversal(dt);
+                Array.Reverse(dt.wagon, 0, n);
+                Array.Reverse(dt.wagon_tc, 0, n);
+                Array.Reverse(dt.wagon_parent, 0, n);
+                if (dt.wagon_collided != null && dt.wagon_collided.Length >= n)
+                    Array.Reverse(dt.wagon_collided, 0, n);
+                entry.DynamicWagons?.Reverse();
+                dt.reversed = sample.Reversed;
+            }
+            entry.HasLightState = false;
+            entry.LastAppliedDoorAnim = -1f;
+            for (int i = 0; i < n; i++)
+            {
+                var tc = dt.wagon_tc[i];
+                if (tc == null) continue;
+                tc.index = i;
+                if (dt.wagon_vel != null && i < dt.wagon_vel.Length) dt.wagon_vel[i] = Vector3.zero;
+                if (dt.wagon_parent[i] == null || dt.wagon[i] == null ||
+                    sample.WagonFlipped == null || i >= sample.WagonFlipped.Length) continue;
+                Transform visual = dt.wagon_parent[i].transform;
+                bool flipped = sample.WagonFlipped[i];
+                if (flipped == (Mathf.Abs(visual.localPosition.z) > 0.001f)) continue;
+                float first = tc.first_axis;
+                tc.first_axis = tc.third_axis;
+                tc.third_axis = first;
+                tc.reversed_int = -tc.reversed_int;
+                visual.localRotation = flipped ? Quaternion.Euler(0f, 180f, 0f) : Quaternion.identity;
+                visual.localPosition = flipped ? Vector3.forward * tc.second_axis : Vector3.zero;
+                var box = dt.wagon[i].GetComponent<BoxCollider>();
+                if (box == null) continue;
+                Vector3 center = box.center;
+                center.z = tc.second_axis - center.z;
+                box.center = center;
+            }
+        }
+
         private void ApplyDiscreteState(TrackedAi entry, AiTrainSample sample)
         {
             DummyTrain dt = entry.Train;
@@ -551,6 +665,8 @@ namespace ElectricTrainsLan.Game
                 ClearClientDummyBlocks(dt.train_id);
             }
 
+            if (sample.Active && (entry.ResetMotion || dt.reversed != sample.Reversed))
+                AlignWagonOrder(entry, sample);
             dt.speed = sample.Speed;
             dt.train_collided = sample.Collided;
 
@@ -592,7 +708,7 @@ namespace ElectricTrainsLan.Game
                 return;
             }
 
-            if (!entry.LastActive)
+            if (!entry.LastActive || dt.train_hidden || !dt.enabled)
             {
                 entry.LastActive = true;
                 dt.train_hidden = false;
@@ -617,17 +733,18 @@ namespace ElectricTrainsLan.Game
 
             SetAiColliderDisabled(entry);
 
-            if (!entry.HasLightState || entry.LastHeadlights != sample.Headlights || entry.LastInsideLights != sample.InsideLights)
+            bool headlights = sample.Headlights && !sample.Collided;
+            if (!entry.HasLightState || entry.LastHeadlights != headlights || entry.LastInsideLights != sample.InsideLights)
             {
-                entry.LastHeadlights = sample.Headlights;
+                entry.LastHeadlights = headlights;
                 entry.LastInsideLights = sample.InsideLights;
                 if (entry.DynamicWagons != null)
                 {
-                    GhostTrain.ApplyLights(entry.DynamicWagons, sample.Headlights && !sample.Collided, sample.InsideLights, false);
+                    GhostTrain.ApplyLights(entry.DynamicWagons, headlights, sample.InsideLights, sample.Reversed);
                 }
                 else
                 {
-                    if (sample.Headlights) dt.TurnOnLights();
+                    if (headlights) dt.TurnOnLights();
                     else if (TurnOffLightsMethod != null) TurnOffLightsMethod.Invoke(dt, null);
                     dt.TurnOnOffInsideLights(sample.InsideLights);
                 }
@@ -639,35 +756,10 @@ namespace ElectricTrainsLan.Game
         private static void ClearClientDummyBlocks(int trainId)
         {
             PathAnalizer pa = PathAnalizer.PA;
-            if (pa == null) return;
-            if (pa.blocks != null)
-            {
-                for (int i = 0; i < pa.blocks.Length; i++)
-                {
-                    if (pa.blocks[i] == trainId) pa.blocks[i] = -1;
-                }
-            }
-            if (pa.blocks_reserve != null)
-            {
-                for (int i = 0; i < pa.blocks_reserve.Length; i++)
-                {
-                    if (pa.blocks_reserve[i] == trainId) pa.blocks_reserve[i] = -1;
-                }
-            }
-            if (pa.paths != null)
-            {
-                for (int i = 0; i < pa.paths.Length; i++)
-                {
-                    if (pa.paths[i] == trainId) pa.paths[i] = -1;
-                }
-            }
-            if (pa.paths_reserve != null)
-            {
-                for (int i = 0; i < pa.paths_reserve.Length; i++)
-                {
-                    if (pa.paths_reserve[i] == trainId) pa.paths_reserve[i] = -1;
-                }
-            }
+            if (pa == null || trainId <= 0) return;
+            var ctrl = controls.CTRL;
+            if (ctrl != null && ctrl.train != null && trainId == ctrl.train.train_id) return;
+            LanManager.ClearTrainIdFromPathAnalizer(pa, trainId);
         }
 
         private static void SetAiColliderDisabled(TrackedAi entry)
@@ -690,6 +782,17 @@ namespace ElectricTrainsLan.Game
             return cam != null && (cam.transform.position - headPos).sqrMagnitude <= baseLimit;
         }
 
+        private void RemovePuppet(TrackedAi entry)
+        {
+            if (entry.DynamicWagons != null && entry.Train != null)
+            {
+                entry.Train.gameObject.SetActive(false);
+                UnityEngine.Object.Destroy(entry.Train.gameObject);
+            }
+            byName.Remove(entry.Name);
+            list.Remove(entry);
+        }
+
         public void SpawnDynamicAi(AiSpawnData data, MainTrain fallbackTemplate)
         {
             if (data == null || string.IsNullOrEmpty(data.AiName) || data.VisualSnapshot == null ||
@@ -698,17 +801,20 @@ namespace ElectricTrainsLan.Game
                 return;
             }
 
-            TrackedAi existing;
-            if (byName.TryGetValue(data.AiName, out existing) && existing.Train != null)
+            // The save may already have instantiated this AI. The spawn packet can
+            // arrive before our first periodic scene scan.
+            if (!initialSceneAiScanned) ScanScene();
+            if (byName.TryGetValue(data.AiName, out var existing))
             {
-                DummyTrain exDt = existing.Train;
-                if (exDt.Real_wagon_count > 0 && exDt.wagon != null && exDt.wagon[0] != null)
+                DummyTrain native = existing.Train;
+                if (existing.DynamicWagons == null && native != null && native.Real_wagon_count > 0 &&
+                    native.wagon != null && native.wagon.Length > 0 && native.wagon[0] != null)
                 {
-                    exDt.train_hidden = false;
-                    exDt.enabled = true;
-                    existing.LastActive = true;
+                    // Let the next authoritative sample reactivate every wagon together.
+                    if (native.train_hidden || !native.enabled) existing.LastActive = false;
                     return;
                 }
+                RemovePuppet(existing);
             }
 
             PlayerSnapshot snap = data.VisualSnapshot;
@@ -720,6 +826,7 @@ namespace ElectricTrainsLan.Game
 
             DummyTrain dt = root.AddComponent<DummyTrain>();
             dt.name = data.AiName;
+            dt.reversed = snap.Reversed;
             dt.train_id = 5000 + nextDynamicPuppetId++;
             dt.is_electric = data.IsElectric;
             dt.door_open_type = data.DoorOpenType;
@@ -851,6 +958,7 @@ namespace ElectricTrainsLan.Game
                 VisualSnapshot = new PlayerSnapshot
                 {
                     TrainName = sourceName,
+                    Reversed = dt.reversed,
                     WagonVisualNames = descriptors,
                     Wagons = transforms
                 }
@@ -866,7 +974,7 @@ namespace ElectricTrainsLan.Game
             for (int i = 0; i < found.Length; i++)
             {
                 DummyTrain dt = found[i];
-                if (dt == null || string.IsNullOrEmpty(dt.name)) continue;
+                if (dt == null || string.IsNullOrEmpty(dt.name) || dt.GetComponent<LanAiPuppet>() != null) continue;
 
                 if (captureInitial && !dt.made_from_maintrain && dt.train_id < 200)
                 {
@@ -876,12 +984,11 @@ namespace ElectricTrainsLan.Game
                 TrackedAi existing;
                 if (byName.TryGetValue(dt.name, out existing))
                 {
-                    if (existing.DynamicWagons == null)
-                    {
-                        existing.Train = dt;
-                        CacheReflectionFields(existing, dt);
-                    }
-                    continue;
+                    if (existing.Train == dt || existing.DynamicWagons != null) continue;
+                    // Reused names must not inherit the previous object's samples or command ID.
+                    if (existing.Train != null && existing.Train.isActiveAndEnabled && !existing.Train.train_hidden)
+                        continue;
+                    list.Remove(existing);
                 }
 
                 TrackedAi entry = new TrackedAi { NetworkId = nextAiNetworkId++, Train = dt, Name = dt.name };

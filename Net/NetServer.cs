@@ -38,6 +38,7 @@ namespace ElectricTrainsLan.Net
         public Thread ReaderThread;
         public Thread WriterThread;
         public volatile bool Alive = true;
+        internal volatile bool Draining;
         public int DisconnectRaised;
 
         public void Close()
@@ -49,6 +50,8 @@ namespace ElectricTrainsLan.Net
 
         public void CloseAfterFlush()
         {
+            // Let the writer deliver the rejection before the reader closes the socket.
+            Draining = true;
             Alive = false;
             SendQueue.Complete(true);
         }
@@ -113,18 +116,15 @@ namespace ElectricTrainsLan.Net
             try { if (listener != null) listener.Stop(); } catch { }
             listener = null;
 
-            foreach (ClientConnection c in clients.Values)
-            {
-                c.Close();
-            }
-
             try
             {
                 if (acceptThread != null) acceptThread.Join(500);
             }
             catch { }
 
-            foreach (ClientConnection c in clients.Values)
+            var closing = GetClients();
+            foreach (ClientConnection c in closing) c.Close();
+            foreach (ClientConnection c in closing)
             {
                 try { if (c.ReaderThread != null) c.ReaderThread.Join(300); } catch { }
                 try { if (c.WriterThread != null) c.WriterThread.Join(300); } catch { }
@@ -159,12 +159,12 @@ namespace ElectricTrainsLan.Net
             c.SendQueue.Enqueue(Protocol.Frame(message));
         }
 
-        public void SendFrame(int id, byte[] frame)
+        public void SendFrame(int id, byte[] frame, uint[] aiIds = null)
         {
             if (frame == null) return;
             ClientConnection c;
             if (!clients.TryGetValue(id, out c) || c == null || !c.Alive) return;
-            c.SendQueue.Enqueue(frame);
+            c.SendQueue.Enqueue(frame, aiIds);
         }
 
         public void Broadcast(byte[] message, int exceptId = -1)
@@ -210,12 +210,18 @@ namespace ElectricTrainsLan.Net
                     continue;
                 }
 
+                ClientConnection conn = null;
                 try
                 {
+                    if (!running)
+                    {
+                        tcp.Close();
+                        break;
+                    }
                     NetSocketUtils.ConfigureSocket(tcp);
 
                     int id = Interlocked.Increment(ref nextPlayerId) - 1;
-                    ClientConnection conn = new ClientConnection();
+                    conn = new ClientConnection();
                     conn.Id = id;
                     conn.Tcp = tcp;
                     conn.Stream = tcp.GetStream();
@@ -226,25 +232,31 @@ namespace ElectricTrainsLan.Net
                     conn.ReaderThread = new Thread(() => ReadLoop(conn));
                     conn.ReaderThread.IsBackground = true;
                     conn.ReaderThread.Name = "ET-LAN-Read-" + id;
-                    conn.ReaderThread.Start();
 
                     conn.WriterThread = new Thread(() => WriteLoop(conn));
                     conn.WriterThread.IsBackground = true;
                     conn.WriterThread.Name = "ET-LAN-Write-" + id;
-                    conn.WriterThread.Start();
 
+                    // Publish the player before a fast client can send Hello or disconnect.
                     events.Enqueue(new ServerEvent
                     {
                         Type = ServerEventType.Connected,
                         PlayerId = id
                     });
 
+                    conn.WriterThread.Start();
+                    conn.ReaderThread.Start();
                     Log("Client socket accepted, id=" + id);
                 }
                 catch (Exception ex)
                 {
                     Log("Client setup failed: " + ex);
-                    try { tcp.Close(); } catch { }
+                    if (conn != null)
+                    {
+                        conn.Close();
+                        RaiseDisconnected(conn);
+                    }
+                    else try { tcp.Close(); } catch { }
                 }
             }
         }
@@ -261,6 +273,7 @@ namespace ElectricTrainsLan.Net
                         break;
                     }
 
+                    if (!running || !conn.Alive) break;
                     conn.LastSeenTicks = Environment.TickCount;
                     events.Enqueue(new ServerEvent
                     {
@@ -275,7 +288,7 @@ namespace ElectricTrainsLan.Net
                 if (conn.Alive) Log("Read error id=" + conn.Id + ": " + ex.Message);
             }
 
-            conn.Alive = false;
+            if (conn.Draining) return;
             conn.Close();
             RaiseDisconnected(conn);
         }

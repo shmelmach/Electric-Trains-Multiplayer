@@ -41,42 +41,49 @@ namespace ElectricTrainsLan.Net
         private const int StateTrimThreshold = 48;
 
         private readonly object sync = new object();
-        private readonly LinkedList<byte[]> queue = new LinkedList<byte[]>();
+        private readonly LinkedList<(byte[] frame, uint[] aiIds)> queue = new LinkedList<(byte[], uint[])>();
+        private LinkedListNode<(byte[] frame, uint[] aiIds)> traffic;
+        private LinkedListNode<(byte[] frame, uint[] aiIds)> clock;
         private bool completed;
         private bool closeAfterDrain;
 
-        public void Enqueue(byte[] frame)
+        private static bool SameAiBatch(uint[] a, uint[] b)
         {
-            if (frame == null) return;
-            bool isState = Protocol.IsStateFrame(frame);
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        public void Enqueue(byte[] frame, uint[] aiIds = null)
+        {
+            if (frame == null || frame.Length < 5) return;
+            bool isState = frame[4] == Protocol.MsgState || aiIds != null;
             lock (sync)
             {
                 if (completed) return;
 
-                if (queue.Count >= StateTrimThreshold)
+                // These are complete snapshots. Keep the latest one at the end so a
+                // backlog cannot replay old red signals or rewind the session clock.
+                byte type = frame[4];
+                if (type == Protocol.MsgTraffic && traffic != null) queue.Remove(traffic);
+                if (type == Protocol.MsgTimeSync && clock != null) queue.Remove(clock);
+                if (isState && queue.Count >= StateTrimThreshold)
                 {
-                    if (isState)
+                    bool replaced = false;
+                    for (var node = queue.First; node != null; node = node.Next)
                     {
-                        // Drop oldest queued state frame to prevent bufferbloat.
-                        LinkedListNode<byte[]> node = queue.First;
-                        while (node != null)
-                        {
-                            LinkedListNode<byte[]> next = node.Next;
-                            if (Protocol.IsStateFrame(node.Value))
-                            {
-                                queue.Remove(node);
-                                break;
-                            }
-                            node = next;
-                        }
-                        if (queue.Count >= StateTrimThreshold * 2)
-                        {
-                            return;
-                        }
+                        if (aiIds != null ? !SameAiBatch(node.Value.aiIds, aiIds)
+                            : !Protocol.SamePlayerState(node.Value.frame, frame)) continue;
+                        queue.Remove(node);
+                        replaced = true;
+                        break;
                     }
+                    if (!replaced && queue.Count >= StateTrimThreshold * 2) return;
                 }
-
-                queue.AddLast(frame);
+                var queued = queue.AddLast((frame, aiIds));
+                if (type == Protocol.MsgTraffic) traffic = queued;
+                if (type == Protocol.MsgTimeSync) clock = queued;
                 Monitor.Pulse(sync);
             }
         }
@@ -87,6 +94,11 @@ namespace ElectricTrainsLan.Net
             {
                 completed = true;
                 closeAfterDrain = drainPending;
+                if (!drainPending)
+                {
+                    queue.Clear();
+                    clock = traffic = null;
+                }
                 Monitor.PulseAll(sync);
             }
         }
@@ -109,9 +121,10 @@ namespace ElectricTrainsLan.Net
 
                 while (queue.Count > 0)
                 {
-                    batch.Add(queue.First.Value);
+                    batch.Add(queue.First.Value.frame);
                     queue.RemoveFirst();
                 }
+                clock = traffic = null;
                 shouldCloseAfter = completed && closeAfterDrain;
                 return true;
             }

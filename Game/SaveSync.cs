@@ -177,6 +177,18 @@ namespace ElectricTrainsLan.Game
                     error = "Хост играет миссию, а миссии не поддерживаются";
                     return false;
                 }
+                if (!Application.CanStreamedLevelBeLoaded(data.level))
+                {
+                    error = "Карта хоста недоступна в этой версии игры: " + data.level;
+                    return false;
+                }
+
+                FieldInfo dataField = typeof(DataPersistenceManager).GetField("gameData", PrivateInstance);
+                if (dataField == null)
+                {
+                    error = "Не удалось получить доступ к данным игры";
+                    return false;
+                }
 
                 GameObject linkObject = FindFreeplayLink();
                 if (linkObject == null)
@@ -213,12 +225,6 @@ namespace ElectricTrainsLan.Game
                 UnityEngine.Object.DontDestroyOnLoad(dpm.gameObject);
                 UnityEngine.Object.DontDestroyOnLoad(linkObject);
 
-                FieldInfo dataField = typeof(DataPersistenceManager).GetField("gameData", PrivateInstance);
-                if (dataField == null)
-                {
-                    error = "Не удалось получить доступ к данным игры";
-                    return false;
-                }
                 dataField.SetValue(dpm, data);
 
                 FieldInfo loadedField = typeof(DataPersistenceManager).GetField("loadedFromFile", PrivateInstance);

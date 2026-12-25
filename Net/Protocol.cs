@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 10;
+        public const byte Version = 11;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -53,15 +53,20 @@ namespace ElectricTrainsLan.Net
         public const byte MsgSceneCargo = 36;
         public const byte MsgCoupled = 37;
         public const byte MsgTraffic = 38;
+        public const byte MsgAiCommand = 39;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
+        public const int MaxAiPerBatch = 256;
 
-        public static bool IsStateFrame(byte[] frame)
+        // Frames start with a four-byte length and the message type. A player state
+        // then contains network ID, owner ID and slot. Other trains are independent.
+        public static bool SamePlayerState(byte[] a, byte[] b)
         {
-            if (frame == null || frame.Length < 5) return false;
-            byte t = frame[4];
-            return t == MsgState || t == MsgAiTrains;
+            if (a.Length < 14 || b.Length < 14 || a[4] != MsgState || b[4] != MsgState) return false;
+            for (int i = 5; i <= 13; i++)
+                if (a[i] != b[i]) return false;
+            return true;
         }
 
         // ------------------------------------------------------------------ framing
@@ -139,12 +144,15 @@ namespace ElectricTrainsLan.Net
             return (payload != null && payload.Length > 0) ? payload[0] : (byte)0;
         }
 
-        public static byte[] Hello(string name)
+        public static byte[] Hello(string name, ushort spawnLength, bool electric, byte powerType)
         {
             return Build(MsgHello, w =>
             {
                 w.Write(Version);
                 w.Write(SafeName(name));
+                w.Write(spawnLength);
+                w.Write(electric);
+                w.Write(powerType);
             });
         }
 
@@ -163,9 +171,15 @@ namespace ElectricTrainsLan.Net
             return Build(MsgSave, w => w.Write(gzipJson));
         }
 
-        public static byte[] Ready()
+        // Earlier v11 builds read only the fixed fields and ignore this optional suffix.
+        public static int ReadLoadId(BinaryReader reader)
         {
-            return Build(MsgReady, null);
+            return reader.BaseStream.Position == reader.BaseStream.Length ? 0 : reader.ReadInt32();
+        }
+
+        public static byte[] Ready(int loadId)
+        {
+            return Build(MsgReady, w => { if (loadId != 0) w.Write(loadId); });
         }
 
         public static byte[] PlayerJoined(int playerId, string name, bool isHost)
@@ -356,14 +370,14 @@ namespace ElectricTrainsLan.Net
             return s;
         }
 
-        public static byte[] AiTrains(float senderTime, List<AiTrainSample> trains)
+        public static byte[] AiTrains(float senderTime, List<AiTrainSample> trains, int offset)
         {
             return Build(MsgAiTrains, w =>
             {
                 w.Write(senderTime);
-                int trainCount = trains != null ? trains.Count : 0;
+                int trainCount = Math.Min(MaxAiPerBatch, trains.Count - offset);
                 w.Write((ushort)trainCount);
-                for (int t = 0; t < trainCount; t++)
+                for (int t = offset; t < offset + trainCount; t++)
                 {
                     AiTrainSample s = trains[t];
                     w.Write(s.NetworkId);
@@ -374,6 +388,7 @@ namespace ElectricTrainsLan.Net
                     if (s.Headlights) flags |= 4;
                     if (s.InsideLights) flags |= 8;
                     if (s.DoorsStatus) flags |= 16;
+                    if (s.Reversed) flags |= 32;
                     w.Write(flags);
                     w.Write(s.Speed);
                     w.Write(s.DoorAnim);
@@ -385,7 +400,8 @@ namespace ElectricTrainsLan.Net
                     for (int i = 0; i < wCount; i++)
                     {
                         bool wagonCollided = s.WagonCollided != null && i < s.WagonCollided.Length && s.WagonCollided[i];
-                        w.Write(wagonCollided);
+                        bool flipped = s.WagonFlipped != null && i < s.WagonFlipped.Length && s.WagonFlipped[i];
+                        w.Write((byte)((wagonCollided ? 1 : 0) | (flipped ? 2 : 0)));
                         WagonTransform wt = s.Wagons[i];
                         w.Write(wt.Cargo);
                         w.Write(wt.Position.x);
@@ -404,7 +420,7 @@ namespace ElectricTrainsLan.Net
         {
             senderTime = r.ReadSingle();
             int trainCount = r.ReadUInt16();
-            if (trainCount > 256) throw new InvalidDataException("ai train count " + trainCount);
+            if (trainCount > MaxAiPerBatch) throw new InvalidDataException("ai train count " + trainCount);
             List<AiTrainSample> list = new List<AiTrainSample>(trainCount);
             for (int t = 0; t < trainCount; t++)
             {
@@ -417,6 +433,7 @@ namespace ElectricTrainsLan.Net
                 s.Headlights = (flags & 4) != 0;
                 s.InsideLights = (flags & 8) != 0;
                 s.DoorsStatus = (flags & 16) != 0;
+                s.Reversed = (flags & 32) != 0;
                 s.Speed = r.ReadSingle();
                 s.DoorAnim = r.ReadByte();
                 s.StationSide = r.ReadSByte();
@@ -424,10 +441,13 @@ namespace ElectricTrainsLan.Net
                 int wCount = r.ReadUInt16();
                 if (wCount > MaxWagons) throw new InvalidDataException("ai wagon count " + wCount);
                 s.WagonCollided = new bool[wCount];
+                s.WagonFlipped = new bool[wCount];
                 s.Wagons = new WagonTransform[wCount];
                 for (int i = 0; i < wCount; i++)
                 {
-                    s.WagonCollided[i] = r.ReadBoolean();
+                    byte wagonFlags = r.ReadByte();
+                    s.WagonCollided[i] = (wagonFlags & 1) != 0;
+                    s.WagonFlipped[i] = (wagonFlags & 2) != 0;
                     WagonTransform wt = new WagonTransform();
                     wt.Cargo = r.ReadByte();
                     wt.Position = new UnityEngine.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
@@ -452,12 +472,23 @@ namespace ElectricTrainsLan.Net
             });
         }
 
-        public static byte[] AiCollision(string aiTrainName, ushort wagonIndex)
+        public static byte[] AiCommand(string name, uint networkId, bool reverse)
+        {
+            return Build(MsgAiCommand, w =>
+            {
+                w.Write(name);
+                w.Write(networkId);
+                w.Write(reverse);
+            });
+        }
+
+        public static byte[] AiCollision(string aiTrainName, ushort wagonIndex, bool reversed)
         {
             return Build(MsgAiCollision, w =>
             {
                 w.Write(aiTrainName ?? "");
                 w.Write(wagonIndex);
+                w.Write(reversed);
             });
         }
 
@@ -768,7 +799,7 @@ namespace ElectricTrainsLan.Net
             return Build(MsgRequestRestart, null);
         }
 
-        public static byte[] AssignSpawn(int cur, int increment, UnityEngine.Vector3 pos, UnityEngine.Vector3 posForReverse)
+        public static byte[] AssignSpawn(int cur, int increment, UnityEngine.Vector3 pos, UnityEngine.Vector3 posForReverse, int loadId)
         {
             return Build(MsgAssignSpawn, w =>
             {
@@ -780,6 +811,7 @@ namespace ElectricTrainsLan.Net
                 w.Write(posForReverse.x);
                 w.Write(posForReverse.y);
                 w.Write(posForReverse.z);
+                w.Write(loadId);
             });
         }
 
