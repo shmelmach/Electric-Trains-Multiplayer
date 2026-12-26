@@ -283,7 +283,7 @@ namespace ElectricTrainsLan.Game
                 catch { }
             }
 
-            if (manager != null && manager.IsConnected && !IsGamePaused(__instance))
+            if (manager != null && manager.IsConnected && !manager.Reconnecting && !IsGamePaused(__instance))
             {
                 Time.timeScale = 1f;
                 AudioListener.pause = false;
@@ -574,7 +574,7 @@ namespace ElectricTrainsLan.Game
         {
             if (__instance == null) return;
             LanManager manager = LanManager.Instance;
-            if (manager == null || !manager.IsConnected) return;
+            if (manager == null || !manager.IsConnected || manager.Reconnecting) return;
 
             bool paused = PauseField != null && (bool)PauseField.GetValue(__instance);
             if (!paused) return;
@@ -759,16 +759,47 @@ namespace ElectricTrainsLan.Game
             }
         }
 
-        [HarmonyPostfix]
-        [HarmonyPatch(typeof(TrackDamage), "GenerateRandomTrackDamage")]
-        private static void GenerateRandomTrackDamagePostfix(ref System.Collections.IEnumerator __result)
+        private static bool SuppressRandomEvent(bool hostOnly)
         {
-            LanManager manager = LanManager.Instance;
-            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
-            {
-                __result = EmptyCoroutine();
-            }
+            var lan = LanManager.Instance;
+            return lan != null && lan.IsConnected &&
+                (lan.DisableRandomEvents || (hostOnly && lan.Mode == LanManager.LanMode.Client));
         }
+
+        // A host can start LAN via F8 while a vanilla generator is already
+        // waiting. Check again at each step, including after a long timer.
+        private static System.Collections.IEnumerator GuardEvent(System.Collections.IEnumerator source, bool hostOnly)
+        {
+            try
+            {
+                while (true)
+                {
+                    if (SuppressRandomEvent(hostOnly))
+                    {
+                        yield return new WaitForSeconds(1f);
+                        continue;
+                    }
+                    if (!source.MoveNext()) yield break;
+                    yield return source.Current;
+                }
+            }
+            finally { (source as System.IDisposable)?.Dispose(); }
+        }
+
+        [HarmonyPostfix, HarmonyPatch(typeof(TrackDamage), "GenerateRandomTrackDamage")]
+        private static void DamageGenerator(ref System.Collections.IEnumerator __result) =>
+            __result = SuppressRandomEvent(true) ? EmptyCoroutine() : GuardEvent(__result, true);
+
+        [HarmonyPostfix, HarmonyPatch(typeof(OverheadWireDamage), "GenerateRandomOverheadWireDamage")]
+        private static void WireGenerator(ref System.Collections.IEnumerator __result) =>
+            __result = SuppressRandomEvent(true) ? EmptyCoroutine() : GuardEvent(__result, true);
+
+        [HarmonyPostfix, HarmonyPatch(typeof(controls), "Breakdown_Coroutine")]
+        private static void TrainFailureGenerator(ref System.Collections.IEnumerator __result) =>
+            __result = GuardEvent(__result, false);
+
+        [HarmonyPrefix, HarmonyPatch(typeof(TrainChecker), "crash_train")]
+        private static bool AllowRandomAiCrash() => !SuppressRandomEvent(true);
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(MainTrain), "connect")]
@@ -850,38 +881,17 @@ namespace ElectricTrainsLan.Game
             if (LanManager.Instance?.Mode == LanManager.LanMode.Client) __result = EmptyCoroutine();
         }
 
-        [HarmonyPostfix]
-        [HarmonyPatch(typeof(TrackRoughness), "GenerateRandomTrackRoughness")]
-        private static void GenerateRandomTrackRoughnessPostfix(ref System.Collections.IEnumerator __result)
-        {
-            LanManager manager = LanManager.Instance;
-            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
-            {
-                __result = EmptyCoroutine();
-            }
-        }
+        [HarmonyPostfix, HarmonyPatch(typeof(TrackRoughness), "GenerateRandomTrackRoughness")]
+        private static void RoughnessGenerator(ref System.Collections.IEnumerator __result) =>
+            __result = SuppressRandomEvent(true) ? EmptyCoroutine() : GuardEvent(__result, true);
 
-        [HarmonyPostfix]
-        [HarmonyPatch(typeof(Snowdrifts), "RandomSnowdriftsGenerator")]
-        private static void RandomSnowdriftsGeneratorPostfix(ref System.Collections.IEnumerator __result)
-        {
-            LanManager manager = LanManager.Instance;
-            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
-            {
-                __result = EmptyCoroutine();
-            }
-        }
+        [HarmonyPostfix, HarmonyPatch(typeof(Snowdrifts), "RandomSnowdriftsGenerator")]
+        private static void SnowGenerator(ref System.Collections.IEnumerator __result) =>
+            __result = GuardEvent(__result, true);
 
-        [HarmonyPostfix]
-        [HarmonyPatch(typeof(RailDirtGenerator), "RandomRaildirtGenerator")]
-        private static void RandomRaildirtGeneratorPostfix(ref System.Collections.IEnumerator __result)
-        {
-            LanManager manager = LanManager.Instance;
-            if (manager != null && manager.IsConnected && manager.Mode == LanManager.LanMode.Client)
-            {
-                __result = EmptyCoroutine();
-            }
-        }
+        [HarmonyPostfix, HarmonyPatch(typeof(RailDirtGenerator), "RandomRaildirtGenerator")]
+        private static void DirtGenerator(ref System.Collections.IEnumerator __result) =>
+            __result = GuardEvent(__result, true);
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(controls), "SetRandomPositionsOfFreetrains")]
@@ -1549,7 +1559,7 @@ namespace ElectricTrainsLan.Game
         {
             if (instance == null || !panelOpen) return;
             LanManager manager = LanManager.Instance;
-            if (manager == null || !manager.IsConnected) return;
+            if (manager == null || !manager.IsConnected || manager.Reconnecting) return;
 
             bool paused = PauseField != null && (bool)PauseField.GetValue(instance);
             if (paused) return;

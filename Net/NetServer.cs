@@ -9,7 +9,6 @@ namespace ElectricTrainsLan.Net
 {
     public enum ServerEventType
     {
-        Connected,
         Disconnected,
         Message
     }
@@ -17,7 +16,7 @@ namespace ElectricTrainsLan.Net
     public class ServerEvent
     {
         public ServerEventType Type;
-        public int PlayerId;
+        public int SocketId;
         public byte[] Payload;
         public string Error;
     }
@@ -26,11 +25,8 @@ namespace ElectricTrainsLan.Net
     {
         public int Id;
         public string Name = "";
-        public bool IsHost;
-        public bool Ready;
         public bool HelloReceived;
-        public int LastSeenTicks;
-        public int PingMs = -1;
+        public int AcceptedAtTicks;
 
         public TcpClient Tcp;
         public NetworkStream Stream;
@@ -66,7 +62,7 @@ namespace ElectricTrainsLan.Net
         private TcpListener listener;
         private Thread acceptThread;
         private volatile bool running;
-        private int nextPlayerId = 1;
+        private int nextSocketId = 1;
 
         private readonly ConcurrentDictionary<int, ClientConnection> clients =
             new ConcurrentDictionary<int, ClientConnection>();
@@ -109,20 +105,27 @@ namespace ElectricTrainsLan.Net
             }
         }
 
-        public void Stop()
+        public void Stop(byte[] goodbye = null)
         {
             if (!running && listener == null) return;
-            running = false;
-            try { if (listener != null) listener.Stop(); } catch { }
-            listener = null;
-
-            try
+            // Keep the readers alive until the writers have sent the shutdown
+            // message. Otherwise a final position update can race the goodbye.
+            if (goodbye != null)
             {
-                if (acceptThread != null) acceptThread.Join(500);
+                foreach (var c in GetClients())
+                {
+                    if (!c.Alive || !c.HelloReceived) continue;
+                    Send(c.Id, goodbye);
+                    c.CloseAfterFlush();
+                }
             }
-            catch { }
-
+            running = false;
+            try { listener?.Stop(); } catch { }
+            listener = null;
+            try { acceptThread?.Join(500); } catch { }
             var closing = GetClients();
+            foreach (var c in closing)
+                if (c.Draining) c.WriterThread?.Join(80);
             foreach (ClientConnection c in closing) c.Close();
             foreach (ClientConnection c in closing)
             {
@@ -172,7 +175,7 @@ namespace ElectricTrainsLan.Net
             byte[] frame = Protocol.Frame(message);
             foreach (ClientConnection c in clients.Values)
             {
-                if (c == null || !c.Alive || c.Id == exceptId) continue;
+                if (c == null || !c.Alive || !c.HelloReceived || c.Id == exceptId) continue;
                 c.SendQueue.Enqueue(frame);
             }
         }
@@ -220,12 +223,12 @@ namespace ElectricTrainsLan.Net
                     }
                     NetSocketUtils.ConfigureSocket(tcp);
 
-                    int id = Interlocked.Increment(ref nextPlayerId) - 1;
+                    int id = Interlocked.Increment(ref nextSocketId) - 1;
                     conn = new ClientConnection();
                     conn.Id = id;
                     conn.Tcp = tcp;
                     conn.Stream = tcp.GetStream();
-                    conn.LastSeenTicks = Environment.TickCount;
+                    conn.AcceptedAtTicks = Environment.TickCount;
 
                     clients[id] = conn;
 
@@ -236,13 +239,6 @@ namespace ElectricTrainsLan.Net
                     conn.WriterThread = new Thread(() => WriteLoop(conn));
                     conn.WriterThread.IsBackground = true;
                     conn.WriterThread.Name = "ET-LAN-Write-" + id;
-
-                    // Publish the player before a fast client can send Hello or disconnect.
-                    events.Enqueue(new ServerEvent
-                    {
-                        Type = ServerEventType.Connected,
-                        PlayerId = id
-                    });
 
                     conn.WriterThread.Start();
                     conn.ReaderThread.Start();
@@ -274,11 +270,10 @@ namespace ElectricTrainsLan.Net
                     }
 
                     if (!running || !conn.Alive) break;
-                    conn.LastSeenTicks = Environment.TickCount;
                     events.Enqueue(new ServerEvent
                     {
                         Type = ServerEventType.Message,
-                        PlayerId = conn.Id,
+                        SocketId = conn.Id,
                         Payload = payload
                     });
                 }
@@ -328,7 +323,7 @@ namespace ElectricTrainsLan.Net
             events.Enqueue(new ServerEvent
             {
                 Type = ServerEventType.Disconnected,
-                PlayerId = conn.Id
+                SocketId = conn.Id
             });
             Log("Client disconnected, id=" + conn.Id);
         }

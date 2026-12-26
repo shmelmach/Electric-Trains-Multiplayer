@@ -13,6 +13,10 @@ namespace ElectricTrainsLan.Game
         private MainTrain template;
         private GameObject cachedMainMarker;
         private Camera cachedMinimapCamera;
+        private readonly Dictionary<Renderer, MaterialPropertyBlock> localMarkerBlocks =
+            new Dictionary<Renderer, MaterialPropertyBlock>();
+        private readonly Dictionary<SpriteRenderer, Color> localMarkerColors =
+            new Dictionary<SpriteRenderer, Color>();
 
         public float InterpolationDelay = 0.12f;
         public bool ShowNameTags = true;
@@ -83,6 +87,18 @@ namespace ElectricTrainsLan.Game
             {
                 if (ghost != null) ghost.SetFallbackTemplate(train);
             }
+        }
+
+        internal IEnumerable<PlayerSnapshot> LatestStates()
+        {
+            foreach (var ghost in ghosts.Values)
+                if (ghost != null && ghost.TryGetLatest(out var state)) yield return state;
+        }
+
+        internal void Suspend(int playerId)
+        {
+            foreach (var ghost in ghosts.Values)
+                if (ghost != null && ghost.PlayerId == playerId) ghost.Suspend();
         }
 
         public void UpdatePlayerName(int playerId, string name)
@@ -286,6 +302,12 @@ namespace ElectricTrainsLan.Game
                 if (marker != null) Object.Destroy(marker);
             }
             mapMarkers.Clear();
+            foreach (var item in localMarkerBlocks)
+                if (item.Key != null) item.Key.SetPropertyBlock(item.Value);
+            foreach (var item in localMarkerColors)
+                if (item.Key != null) item.Key.color = item.Value;
+            localMarkerBlocks.Clear();
+            localMarkerColors.Clear();
             cachedMainMarker = null;
             cachedMinimapCamera = null;
             GhostTrain.ClearStaticCaches();
@@ -320,6 +342,17 @@ namespace ElectricTrainsLan.Game
             if (cachedMainMarker == null)
             {
                 cachedMainMarker = GameObject.Find("minimapMainTrain");
+                if (cachedMainMarker != null && LanManager.Instance != null)
+                {
+                    foreach (var renderer in cachedMainMarker.GetComponentsInChildren<Renderer>(true))
+                    {
+                        var block = new MaterialPropertyBlock();
+                        renderer.GetPropertyBlock(block);
+                        localMarkerBlocks[renderer] = block;
+                        if (renderer is SpriteRenderer sprite) localMarkerColors[sprite] = sprite.color;
+                    }
+                    TintMapMarker(cachedMainMarker, PlayerColors.For(LanManager.Instance.LocalPlayerId));
+                }
             }
             if (cachedMainMarker == null) return;
 
@@ -337,7 +370,6 @@ namespace ElectricTrainsLan.Game
                 GameObject marker = GetOrCreateMapMarker(markerKey, cachedMainMarker);
                 if (marker == null) continue;
 
-                TintMapMarker(marker, new Color(0.15f, 0.9f, 1f, 1f));
                 marker.transform.position = new Vector3(headPos.x, headPos.y + 40.5f, headPos.z);
                 marker.transform.rotation = ghost.FlipMapMarker ? headRot * Quaternion.Euler(0f, 180f, 0f) : headRot;
                 marker.transform.localScale = cachedMainMarker.transform.localScale;
@@ -372,7 +404,7 @@ namespace ElectricTrainsLan.Game
                     Object.Destroy(autoTrackers[i]);
                 }
             }
-            TintMapMarker(marker, new Color(0.15f, 0.9f, 1f, 1f));
+            TintMapMarker(marker, PlayerColors.For(playerId));
             mapMarkers[playerId] = marker;
             return marker;
         }
@@ -388,7 +420,6 @@ namespace ElectricTrainsLan.Game
                 r.GetPropertyBlock(SharedPropBlock);
                 SharedPropBlock.SetColor("_Color", color);
                 r.SetPropertyBlock(SharedPropBlock);
-                if (r.material != null) r.material.color = color;
             }
 
             SpriteRenderer[] sprites = marker.GetComponentsInChildren<SpriteRenderer>(true);
@@ -484,6 +515,7 @@ namespace ElectricTrainsLan.Game
                 GUI.color = new Color(0f, 0f, 0f, 0.75f);
                 GUI.Label(new Rect(rect.x + 1f, rect.y + 1f, rect.width, rect.height), displayName, shadowStyle);
                 GUI.color = oldColor;
+                nameStyle.normal.textColor = PlayerColors.For(ghost.PlayerId);
                 GUI.Label(rect, displayName, nameStyle);
             }
         }
@@ -514,7 +546,7 @@ namespace ElectricTrainsLan.Game
             nameStyle.alignment = TextAnchor.MiddleCenter;
             nameStyle.fontSize = 16;
             nameStyle.fontStyle = FontStyle.Bold;
-            nameStyle.normal.textColor = new Color(1f, 0.92f, 0.55f);
+            nameStyle.richText = false;
             nameStyle.wordWrap = false;
 
             shadowStyle = new GUIStyle(nameStyle);

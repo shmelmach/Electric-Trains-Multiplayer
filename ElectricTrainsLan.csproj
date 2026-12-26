@@ -5,7 +5,7 @@
     <LangVersion>9.0</LangVersion>
     <AssemblyName>ElectricTrainsLan</AssemblyName>
     <RootNamespace>ElectricTrainsLan</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.10.0</Version>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>

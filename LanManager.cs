@@ -14,21 +14,27 @@ namespace ElectricTrainsLan
         public string Name = "";
         public bool IsHost;
         public bool Ready;
-        public bool HelloReceived;
         public int SpawnLength;
         public bool SpawnElectric;
         public byte SpawnPowerType;
         internal enum LoadState { Waiting, Preparing, Sent, Failed }
         internal LoadState Load;
         internal int LoadId;
-        internal float ConnectedAt;
         public bool AccessOpen = true;
         public int PingMs = -1;
         public float LastStateAt;
+        internal int SocketId;
+        internal string ResumeKey;
+        internal float AwayUntil;
+        internal float LastPacketAt;
+        internal float LastRepairAt = -10f;
+        internal float LastAuditRequest = -10f;
+        public bool Away => AwayUntil > 0f;
     }
 
     public class LanChatLine
     {
+        public int PlayerId;
         public string Sender;
         public string Text;
         public float Time;
@@ -68,6 +74,7 @@ namespace ElectricTrainsLan
         public float InterpolationDelay = 0.15f;
         public bool ShowNameTags = true;
         public bool Verbose;
+        public bool DisableRandomEvents = true;
         public bool LocalAccessOpen = true;
         public float GhostCollisionGraceUntil;
 
@@ -321,8 +328,7 @@ namespace ElectricTrainsLan
                 Name = Protocol.SafeName(PlayerName),
                 IsHost = true,
                 AccessOpen = LocalAccessOpen,
-                Ready = false,
-                HelloReceived = true
+                Ready = false
             });
 
             SetStatus("Сервер запущен на порту " + Port + ".");
@@ -388,6 +394,7 @@ namespace ElectricTrainsLan
             ghosts.Clear();
             if (aiSync != null) aiSync.Clear();
 
+            lastHostPacketAt = Time.realtimeSinceStartup;
             client.Send(Protocol.Hello(PlayerName, spawnLength, selected != null && selected.is_electric,
                 selected != null ? selected.electricity_type : (byte)0));
             SetStatus("Подключение к " + JoinAddress + ":" + Port + "...");
@@ -396,6 +403,7 @@ namespace ElectricTrainsLan
 
         public void StopSession(string reason)
         {
+            EndConnectionTracking();
             clientTrainName = null;
             clientTrainColor = 0;
             hasPendingAssignedSpawn = false;
@@ -404,14 +412,14 @@ namespace ElectricTrainsLan
             server = null;
             if (oldServer != null)
             {
-                try { oldServer.Stop(); } catch { }
+                try { oldServer.Stop(Protocol.Build(Protocol.MsgSessionEnd, null)); } catch { }
             }
 
             NetClient oldClient = client;
             client = null;
             if (oldClient != null)
             {
-                try { oldClient.Stop(); } catch { }
+                try { oldClient.Stop(Protocol.Build(Protocol.MsgLeave, null)); } catch { }
             }
 
             if (Mode != LanMode.None) Application.runInBackground = previousRunInBackground;
@@ -462,6 +470,7 @@ namespace ElectricTrainsLan
         private void ResetLevelTracking()
         {
             worldGeneration++;
+            ResetAudits();
             // Compressions already in progress keep their old queue until they finish.
             mainThreadQueue = new System.Collections.Concurrent.ConcurrentQueue<System.Action>();
             if (remoteRecoveryRunning)
@@ -542,6 +551,7 @@ namespace ElectricTrainsLan
 
         private void ResetHostLoads()
         {
+            RemoveAbsentPlayers();
             byte[] resetMsg = Protocol.WorldReset();
             for (int i = 0; i < Players.Count; i++)
             {
@@ -549,35 +559,33 @@ namespace ElectricTrainsLan
                 if (p == null || p.IsHost || p.Load == LanPlayer.LoadState.Failed) continue;
                 p.Load = LanPlayer.LoadState.Waiting;
                 p.Ready = false;
-                if (p.HelloReceived)
-                {
-                    server.Send(p.Id, resetMsg);
-                }
+                server.Send(p.SocketId, resetMsg);
             }
         }
 
         public void RequestClientRestart()
         {
-            if (Mode != LanMode.Client || client == null || !readySent) return;
+            if (Mode != LanMode.Client || client == null || !readySent || Reconnecting) return;
             client.Send(Protocol.RequestRestart());
             SetStatus("Запрос перезапуска у хоста...");
         }
 
         public void SendChat(string text)
         {
+            if (Reconnecting) return;
             text = Protocol.SafeChat(text);
             if (string.IsNullOrEmpty(text)) return;
 
             if (Mode == LanMode.Host && server != null)
             {
                 string name = Protocol.SafeName(PlayerName);
-                AddChat(name, text);
+                AddChat(0, name, text);
                 server.Broadcast(Protocol.Chat(0, name, text));
             }
             else if (Mode == LanMode.Client && client != null)
             {
                 string name = Protocol.SafeName(PlayerName);
-                AddChat(name, text);
+                AddChat(LocalPlayerId, name, text);
                 client.Send(Protocol.Chat(LocalPlayerId, name, text));
             }
         }
@@ -604,7 +612,7 @@ namespace ElectricTrainsLan
             if (self != null) self.AccessOpen = LocalAccessOpen;
             if (ghosts != null) ghosts.SetPlayerAccessOpen(LocalPlayerId, LocalAccessOpen);
 
-            if (IsConnected)
+            if (IsConnected && !Reconnecting)
             {
                 SendToSession(Protocol.TrainAccess(LocalPlayerId, LocalAccessOpen));
             }
@@ -634,6 +642,7 @@ namespace ElectricTrainsLan
             if (Mode == LanMode.None) return;
 
             float now = Time.realtimeSinceStartup;
+            if (!UpdateConnections(now)) return;
             if (now >= nextPingAt && (Mode == LanMode.Host || LocalPlayerId >= 0))
             {
                 nextPingAt = now + 2f;
@@ -657,7 +666,7 @@ namespace ElectricTrainsLan
             if (!levelReady || preparingClientTrain != null) return;
 
             controls ctrl = controls.CTRL;
-            if (ctrl != null && !LanPatches.IsGamePaused(ctrl) && Time.timeScale < 0.99f)
+            if (!Reconnecting && ctrl != null && !LanPatches.IsGamePaused(ctrl) && Time.timeScale < 0.99f)
             {
                 Time.timeScale = 1f;
                 AudioListener.pause = false;
@@ -734,6 +743,7 @@ namespace ElectricTrainsLan
                     {
                         nextWorldRefresh = now + 8f;
                         SendSceneCargo();
+                        SyncTargetsHost(ctrl, true);
                     }
                     SyncRoadEventsHost(refresh);
                 }
@@ -744,6 +754,7 @@ namespace ElectricTrainsLan
                 }
             }
 
+            AuditSession(now);
             ghosts.Update();
             SyncTraffic(now, train);
             if (Mode == LanMode.Client && aiSync != null)
@@ -838,6 +849,10 @@ namespace ElectricTrainsLan
             {
                 loadingLevel = false;
                 ClearTraffic();
+                // Switch callbacks during LoadData refer to the host's trains.
+                ownedTrains.Clear();
+                lastActiveTrain = null;
+                HideHostParkedCopies();
                 CleanupClientDuplicateAddedTrains();
                 if (!hasPendingAssignedSpawn)
                 {
@@ -1013,6 +1028,9 @@ namespace ElectricTrainsLan
                 {
                     MainTrain mt = allMts[i];
                     if (mt == null || mt.wagon == null) continue;
+                    // A loaded game can already have a different active locomotive.
+                    if (Mode == LanMode.Host && mt.base_train && mt != ctrl.train &&
+                        IsTrainAlive(mt) && !ownedTrains.Contains(mt)) ownedTrains.Add(mt);
                     string src = ResolveBaseTrainName(mt.gameObject);
                     if (string.IsNullOrEmpty(src) && mt.base_train && string.Equals(mt.gameObject.name, "train", StringComparison.Ordinal))
                     {
@@ -1125,7 +1143,7 @@ namespace ElectricTrainsLan
             for (int i = 0; i < Players.Count; i++)
             {
                 LanPlayer player = Players[i];
-                if (player.IsHost || !player.HelloReceived || player.Load != LanPlayer.LoadState.Waiting) continue;
+                if (player.IsHost || player.Load != LanPlayer.LoadState.Waiting) continue;
                 SendSaveTo(player);
             }
         }
@@ -1417,6 +1435,7 @@ namespace ElectricTrainsLan
         private void SendRemoveSlot(byte slot)
         {
             movingParkedSlots.Remove(slot);
+            sentSnapshots.Remove(slot);
             if (LocalPlayerId < 0) return;
             SendToSession(Protocol.RemoveSlot(LocalPlayerId, slot));
         }
@@ -2309,6 +2328,7 @@ namespace ElectricTrainsLan
 
         private void SendSnapshot(PlayerSnapshot snapshot)
         {
+            sentSnapshots[snapshot.TrainSlot] = snapshot;
             SendToSession(Protocol.State(snapshot));
         }
 
@@ -2346,37 +2366,31 @@ namespace ElectricTrainsLan
 
         private void HandleServerEvent(NetServer s, ServerEvent ev)
         {
-            switch (ev.Type)
+            if (ev.Type == ServerEventType.Message && Protocol.TypeOf(ev.Payload) == Protocol.MsgHello)
             {
-                case ServerEventType.Connected:
-                {
-                    if (s.GetClient(ev.PlayerId)?.Alive != true) return;
-                    if (Players.Count >= MaxPlayers)
-                    {
-                        s.Send(ev.PlayerId, Protocol.Error("Сервер заполнен"));
-                        s.Disconnect(ev.PlayerId, true);
-                        return;
-                    }
-                    Players.Add(new LanPlayer
-                    {
-                        Id = ev.PlayerId,
-                        Name = "Player " + ev.PlayerId,
-                        ConnectedAt = Time.realtimeSinceStartup,
-                        IsHost = false
-                    });
-                    break;
-                }
-                case ServerEventType.Disconnected:
-                {
-                    HandleHostPlayerLeft(s, ev.PlayerId);
-                    break;
-                }
-                case ServerEventType.Message:
-                {
-                    HandleHostMessage(s, ev.PlayerId, ev.Payload);
-                    break;
-                }
+                AcceptHello(s, ev.SocketId, ev.Payload);
+                return;
             }
+
+            // Socket IDs are never reused. Late events from an old socket must not
+            // disconnect the player who just resumed on a different one.
+            LanPlayer player = null;
+            foreach (var p in Players)
+                if (!p.IsHost && p.SocketId == ev.SocketId) { player = p; break; }
+            if (player == null) return;
+            if (ev.Type == ServerEventType.Disconnected)
+            {
+                SuspendPlayer(player);
+                return;
+            }
+            player.LastPacketAt = Time.realtimeSinceStartup;
+            if (Protocol.TypeOf(ev.Payload) == Protocol.MsgLeave)
+            {
+                s.Disconnect(player.SocketId);
+                HandleHostPlayerLeft(s, player.Id);
+                return;
+            }
+            HandleHostMessage(s, player.Id, ev.Payload);
         }
 
         private void HandleHostPlayerLeft(NetServer s, int playerId)
@@ -2384,7 +2398,6 @@ namespace ElectricTrainsLan
             LanPlayer player = FindPlayer(playerId);
             if (player == null) return;
 
-            bool announced = player.HelloReceived;
             string name = player.Name;
             Players.Remove(player);
             ghosts.Remove(playerId);
@@ -2392,11 +2405,8 @@ namespace ElectricTrainsLan
             clientPings.Remove(playerId);
             recentAssignedSpawns.Remove(playerId);
 
-            if (announced && s != null)
-            {
-                s.Broadcast(Protocol.PlayerLeft(playerId));
-            }
-            if (player.HelloReceived && player.Load != LanPlayer.LoadState.Failed)
+            s?.Broadcast(Protocol.PlayerLeft(playerId));
+            if (player.Load != LanPlayer.LoadState.Failed)
                 SetStatus((string.IsNullOrEmpty(name) ? ("Игрок " + playerId) : name) + " отключился");
         }
 
@@ -2405,113 +2415,46 @@ namespace ElectricTrainsLan
             byte type = Protocol.TypeOf(payload);
             LanPlayer sender = FindPlayer(playerId);
             if (sender == null || sender.Load == LanPlayer.LoadState.Failed) return;
-            if (type == Protocol.MsgHello)
-            {
-                if (sender.HelloReceived) return;
-            }
-            else
-            {
-                if (!sender.HelloReceived) return;
-                // Packets from the previous world can still be in flight after a restart.
-                if (!sender.Ready && type != Protocol.MsgReady && type != Protocol.MsgTrainAccess &&
-                    type != Protocol.MsgPing && type != Protocol.MsgPong && type != Protocol.MsgChat &&
-                    type != Protocol.MsgError) return;
-            }
+            // Packets from the previous world can still be in flight after a restart.
+            if (!sender.Ready && type != Protocol.MsgReady && type != Protocol.MsgTrainAccess &&
+                type != Protocol.MsgPing && type != Protocol.MsgPong && type != Protocol.MsgChat &&
+                type != Protocol.MsgError) return;
             BinaryReader reader = Protocol.Open(payload);
             try
             {
                 switch (type)
                 {
-                    case Protocol.MsgHello:
-                    {
-                        byte version = reader.ReadByte();
-                        string name = Protocol.SafeName(reader.ReadString());
-
-                        if (version != Protocol.Version)
-                        {
-                            s.Send(playerId, Protocol.Error("Версия мода не совпадает с хостом"));
-                            s.Disconnect(playerId, true);
-                            return;
-                        }
-
-                        LanPlayer player = FindPlayer(playerId);
-                        if (player == null) return;
-
-                        player.Name = name;
-                        int span = reader.ReadUInt16();
-                        player.SpawnLength = span == 0 ? 0 : Mathf.Clamp(span, 70, 600);
-                        player.SpawnElectric = reader.ReadBoolean();
-                        player.SpawnPowerType = reader.ReadByte();
-                        player.HelloReceived = true;
-
-                        ClientConnection connection = s.GetClient(playerId);
-                        if (connection != null) connection.Name = name;
-
-                        s.Send(playerId, Protocol.Welcome(playerId, Protocol.SafeName(PlayerName)));
-                        s.Send(playerId, Protocol.PlayerJoined(0, Protocol.SafeName(PlayerName), true));
-
-                        for (int i = 0; i < Players.Count; i++)
-                        {
-                            LanPlayer other = Players[i];
-                            if (other.IsHost || other.Id == playerId || !other.Ready) continue;
-                            s.Send(playerId, Protocol.PlayerJoined(other.Id, other.Name, other.IsHost));
-                        }
-
-                        SetStatus(name + " подключился");
-
-                        if (levelReady) SendSaveTo(player);
-                        break;
-                    }
                     case Protocol.MsgReady:
                     {
-                        LanPlayer player = FindPlayer(playerId);
-                        if (player == null || player.Ready || !levelReady || player.Load != LanPlayer.LoadState.Sent) return;
-                        int loadId = Protocol.ReadLoadId(reader);
-                        if (loadId != 0 && loadId != player.LoadId) return;
-
-                        player.Ready = true;
-                        s.Broadcast(Protocol.PlayerJoined(playerId, player.Name, false), playerId);
-                        foreach (var member in Players)
-                            if (member.Ready && member.Id != playerId)
-                                s.Send(playerId, Protocol.TrainAccess(member.Id, member.AccessOpen));
-                        BroadcastToReady(Protocol.TrainAccess(playerId, player.AccessOpen), playerId);
-                        SetStatus(player.Name + " в игре");
-
-                        if (levelReady)
-                        {
-                            nextFullSwitchAt = nextSwitchSyncAt = nextTrafficAt = 0f;
-                            SyncTargetsHost(controls.CTRL, true);
-                            SyncRoadEventsHost(true);
-                            SyncTurntable(true);
-                            SendSceneCargo();
-                            if (aiSync != null)
-                            {
-                                List<AiSpawnData> dynSpawns = aiSync.GetAllDynamicSpawns();
-                                if (dynSpawns != null)
-                                {
-                                    for (int d = 0; d < dynSpawns.Count; d++)
-                                    {
-                                        s.Send(playerId, Protocol.AiSpawn(dynSpawns[d]));
-                                    }
-                                }
-                            }
-                        }
+                        if (sender.Ready || !levelReady || sender.Load != LanPlayer.LoadState.Sent ||
+                            reader.ReadInt32() != sender.LoadId) return;
+                        ActivatePlayer(sender, false);
                         break;
                     }
+                    case Protocol.MsgAudit:
+                        ReceiveAudit(reader, playerId);
+                        break;
+                    case Protocol.MsgResync:
+                        RepairClient(sender);
+                        break;
+                    case Protocol.MsgRepairState:
                     case Protocol.MsgState:
                     {
                         LanPlayer player = FindPlayer(playerId);
                         if (player == null || !player.Ready) return;
 
                         PlayerSnapshot snapshot = Protocol.ParseState(reader);
+                        if (snapshot.TrainSlot > 250 || snapshot.Wagons.Length == 0) return;
                         snapshot.PlayerId = playerId;
+                        snapshot.NetworkId = ComputeTrainNetworkId(playerId, snapshot.TrainSlot);
                         snapshot.ReceivedAt = Time.realtimeSinceStartup;
                         player.LastStateAt = snapshot.ReceivedAt;
                         if (snapshot.TrainSlot == 0) recentAssignedSpawns.Remove(playerId);
 
                         TryHideUntouchedSceneDuplicate(snapshot);
                         ghosts.Apply(snapshot, player.Name);
-                        BroadcastToReady(Protocol.State(snapshot), playerId);
+                        BroadcastToReady(type == Protocol.MsgRepairState
+                            ? Protocol.RepairState(snapshot) : Protocol.State(snapshot), playerId);
                         break;
                     }
                     case Protocol.MsgChat:
@@ -2524,14 +2467,14 @@ namespace ElectricTrainsLan
                         LanPlayer player = FindPlayer(playerId);
                         string name = player != null ? player.Name : ("Player " + playerId);
 
-                        AddChat(name, text);
-                        s.Broadcast(Protocol.Chat(playerId, name, text), playerId);
+                        AddChat(playerId, name, text);
+                        s.Broadcast(Protocol.Chat(playerId, name, text), sender.SocketId);
                         break;
                     }
                     case Protocol.MsgPing:
                     {
                         int sequence = reader.ReadInt32();
-                        s.Send(playerId, Protocol.Pong(sequence));
+                        s.Send(sender.SocketId, Protocol.Pong(sequence));
                         break;
                     }
                     case Protocol.MsgPong:
@@ -2572,7 +2515,7 @@ namespace ElectricTrainsLan
                         }
                         else
                         {
-                            s.Send(targetPlayerId, Protocol.Collision(targetPlayerId, targetSlot, targetWagonIdx, impactPt));
+                            SendToPlayer(targetPlayerId, Protocol.Collision(targetPlayerId, targetSlot, targetWagonIdx, impactPt));
                         }
                         break;
                     }
@@ -2608,7 +2551,7 @@ namespace ElectricTrainsLan
                         }
                         else
                         {
-                            s.Send(targetOwnerId, Protocol.ClaimTrain(playerId, targetOwnerId, targetSlot));
+                            SendToPlayer(targetOwnerId, Protocol.ClaimTrain(playerId, targetOwnerId, targetSlot));
                         }
                         break;
                     }
@@ -2622,7 +2565,7 @@ namespace ElectricTrainsLan
                         }
                         else
                         {
-                            s.Send(transfer.TargetPlayerId, Protocol.TransferTrain(transfer));
+                            SendToPlayer(transfer.TargetPlayerId, Protocol.TransferTrain(transfer));
                         }
                         break;
                     }
@@ -2655,7 +2598,7 @@ namespace ElectricTrainsLan
                         }
                         else
                         {
-                            s.Send(targetPlayerId, Protocol.RecoverTrain(targetPlayerId, targetSlot, recCur, recInc, recPos, recPosRev, recPpCur, recPp, recPpInc));
+                            SendToPlayer(targetPlayerId, Protocol.RecoverTrain(targetPlayerId, targetSlot, recCur, recInc, recPos, recPosRev, recPpCur, recPp, recPpInc));
                         }
                         break;
                     }
@@ -2674,8 +2617,8 @@ namespace ElectricTrainsLan
                         if (ghosts != null) ghosts.Remove(playerId);
                         ClearTraffic(playerId);
                         recentAssignedSpawns.Remove(playerId);
-                        s.Broadcast(Protocol.PlayerLeft(playerId), playerId);
-                        s.Send(playerId, Protocol.WorldReset());
+                        s.Broadcast(Protocol.PlayerLeft(playerId), sender.SocketId);
+                        s.Send(sender.SocketId, Protocol.WorldReset());
                         SendSaveTo(player);
                         break;
                     }
@@ -2734,7 +2677,7 @@ namespace ElectricTrainsLan
             }
             catch (Exception ex)
             {
-                Log("Bad message from client " + playerId + ": " + ex.Message);
+                Log("Bad message type " + type + " from client " + playerId + ": " + ex);
             }
             finally
             {
@@ -2746,10 +2689,11 @@ namespace ElectricTrainsLan
         {
             if (ev.Type == ClientEventType.Disconnected)
             {
-                StopSession(string.IsNullOrEmpty(ev.Error) ? "Соединение с хостом потеряно" : ev.Error);
+                BeginReconnect();
                 return;
             }
 
+            lastHostPacketAt = Time.realtimeSinceStartup;
             byte type = Protocol.TypeOf(ev.Payload);
             BinaryReader reader = Protocol.Open(ev.Payload);
             try
@@ -2768,6 +2712,15 @@ namespace ElectricTrainsLan
                             return;
                         }
 
+                        string key = reader.ReadString();
+                        bool resumed = reader.ReadBoolean();
+                        DisableRandomEvents = reader.ReadBoolean();
+                        if (resumed != Reconnecting || (resumed && (playerId != LocalPlayerId || resumeKey != key)))
+                        {
+                            StopSession("Неверное подтверждение переподключения.");
+                            return;
+                        }
+                        resumeKey = key;
                         LocalPlayerId = playerId;
                         Players.Clear();
                         Players.Add(new LanPlayer
@@ -2783,12 +2736,36 @@ namespace ElectricTrainsLan
                             Name = Protocol.SafeName(PlayerName),
                             IsHost = false,
                             AccessOpen = LocalAccessOpen,
-                            Ready = false
+                            Ready = resumed
                         });
                         c.Send(Protocol.TrainAccess(playerId, LocalAccessOpen));
-                        SetStatus("Подключено к " + hostName + ". Загрузка игры...");
+                        if (resumed) FinishReconnect();
+                        else SetStatus("Подключено к " + hostName + ". Загрузка игры...");
                         break;
                     }
+                    case Protocol.MsgSessionEnd:
+                        StopSession("Хост закрыл комнату.");
+                        return;
+                    case Protocol.MsgAway:
+                    {
+                        var absent = FindPlayer(reader.ReadInt32());
+                        if (absent != null)
+                        {
+                            absent.AwayUntil = float.PositiveInfinity;
+                            ghosts.Suspend(absent.Id);
+                        }
+                        break;
+                    }
+                    case Protocol.MsgAudit:
+                        ReceiveAudit(reader, -1);
+                        break;
+                    case Protocol.MsgAiAudit:
+                        if (aiSync.ReconcileDynamicAi(reader)) RequestRepair();
+                        break;
+                    case Protocol.MsgResync:
+                        foreach (var state in sentSnapshots.Values) c.Send(Protocol.RepairState(state));
+                        ForceLocalSync();
+                        break;
                     case Protocol.MsgSave:
                     {
                         if (loadingLevel || worldLoaded) return;
@@ -2830,6 +2807,7 @@ namespace ElectricTrainsLan
                         player.Id = playerId;
                         player.Name = name;
                         player.IsHost = isHost;
+                        player.AwayUntil = 0f;
                         player.Ready = true;
                         ghosts.UpdatePlayerName(playerId, name);
                         break;
@@ -2843,6 +2821,7 @@ namespace ElectricTrainsLan
                         ClearTraffic(playerId);
                         break;
                     }
+                    case Protocol.MsgRepairState:
                     case Protocol.MsgState:
                     {
                         PlayerSnapshot snapshot = Protocol.ParseState(reader);
@@ -2866,14 +2845,15 @@ namespace ElectricTrainsLan
 
                         TryHideUntouchedSceneDuplicate(snapshot);
                         ghosts.Apply(snapshot, player.Name);
+                        if (player.Away) ghosts.Suspend(player.Id);
                         break;
                     }
                     case Protocol.MsgChat:
                     {
-                        reader.ReadInt32();
+                        int senderId = reader.ReadInt32();
                         string name = Protocol.SafeName(reader.ReadString());
                         string text = Protocol.SafeChat(reader.ReadString());
-                        AddChat(name, text);
+                        AddChat(senderId, name, text);
                         break;
                     }
                     case Protocol.MsgPing:
@@ -2897,7 +2877,7 @@ namespace ElectricTrainsLan
                     case Protocol.MsgError:
                     {
                         string text = Protocol.SafeChat(reader.ReadString());
-                        if (!worldLoaded && !readySent) StopSession("Хост: " + text);
+                        if (Reconnecting || (!worldLoaded && !readySent)) StopSession("Хост: " + text);
                         else SetStatus("Хост: " + text);
                         break;
                     }
@@ -3019,6 +2999,7 @@ namespace ElectricTrainsLan
                         ResetLevelTracking();
                         hasPendingAssignedSpawn = false;
                         assignedLoadId = 0;
+                        hostParkedCopies.Clear();
                         foreach (var member in Players)
                             if (!member.IsHost) member.Ready = false;
                         LanPatches.ClearSwitchTracking();
@@ -3059,7 +3040,11 @@ namespace ElectricTrainsLan
                         int sCur, sInc;
                         Vector3 sPos, sPosRev;
                         Protocol.ParseAssignSpawn(reader, out sCur, out sInc, out sPos, out sPosRev);
-                        assignedLoadId = Protocol.ReadLoadId(reader);
+                        assignedLoadId = reader.ReadInt32();
+                        hostParkedCopies.Clear();
+                        int parkedCount = reader.ReadByte();
+                        for (int i = 0; i < parkedCount; i++)
+                            hostParkedCopies.Add((reader.ReadString(), reader.ReadInt32()));
                         hasPendingAssignedSpawn = true;
                         assignedSpawnCur = sCur;
                         assignedSpawnInc = sInc;
@@ -3085,7 +3070,7 @@ namespace ElectricTrainsLan
             }
             catch (Exception ex)
             {
-                Log("Bad message from host: " + ex.Message);
+                Log("Bad message type " + type + " from host: " + ex);
             }
             finally
             {
@@ -3176,13 +3161,13 @@ namespace ElectricTrainsLan
             player.Load = LanPlayer.LoadState.Failed;
             recentAssignedSpawns.Remove(player.Id);
             SetStatus(player.Name + " — " + reason);
-            server.Send(player.Id, Protocol.Error(reason));
-            server.Disconnect(player.Id, true);
+            server.Send(player.SocketId, Protocol.Error(reason));
+            server.Disconnect(player.SocketId, true);
         }
 
         private void SendSaveTo(LanPlayer player)
         {
-            if (server == null || player == null || player.IsHost || !player.HelloReceived ||
+            if (server == null || player == null || player.IsHost ||
                 player.Load != LanPlayer.LoadState.Waiting || !levelReady ||
                 Time.realtimeSinceStartup - readyAt < 0.2f) return;
 
@@ -3199,7 +3184,7 @@ namespace ElectricTrainsLan
                     RejectLoad(player, "Нет свободного пути с выездом для этого поезда.");
                     return;
                 }
-                assignment = Protocol.AssignSpawn(cur, inc, pos, reverse, loadId);
+                assignment = Protocol.AssignSpawn(cur, inc, pos, reverse, loadId, HostParkedCopies());
             }
             catch (Exception ex)
             {
@@ -3238,14 +3223,14 @@ namespace ElectricTrainsLan
                 {
                     if (server != targetServer || !targetServer.Running || FindPlayer(player.Id) != player ||
                         player.Load != LanPlayer.LoadState.Preparing || player.LoadId != loadId ||
-                        targetServer.GetClient(player.Id)?.Alive != true) return;
+                        targetServer.GetClient(player.SocketId)?.Alive != true) return;
                     if (failure != null)
                     {
                         RejectLoad(player, failure);
                         return;
                     }
-                    targetServer.Send(player.Id, assignment);
-                    targetServer.SendFrame(player.Id, saveFrame);
+                    targetServer.Send(player.SocketId, assignment);
+                    targetServer.SendFrame(player.SocketId, saveFrame);
                     player.Load = LanPlayer.LoadState.Sent;
                     SetStatus("Мир отправлен игроку " + player.Name + " (" + (saveFrame.Length / 1024) + " КБ)");
                 });
@@ -3259,8 +3244,8 @@ namespace ElectricTrainsLan
             for (int i = 0; i < Players.Count; i++)
             {
                 LanPlayer player = Players[i];
-                if (player.IsHost || player.Id == exceptId || !player.Ready) continue;
-                server.SendFrame(player.Id, frame, aiIds);
+                if (player.IsHost || player.Away || player.Id == exceptId || !player.Ready) continue;
+                server.SendFrame(player.SocketId, frame, aiIds);
             }
         }
 
@@ -3273,12 +3258,7 @@ namespace ElectricTrainsLan
                 for (int i = 0; i < Players.Count; i++)
                 {
                     LanPlayer player = Players[i];
-                    if (player.IsHost) continue;
-                    if (!player.HelloReceived)
-                    {
-                        if (Time.realtimeSinceStartup - player.ConnectedAt > 15f) server.Disconnect(player.Id);
-                        continue;
-                    }
+                    if (player.IsHost || player.Away) continue;
 
                     PingWait existing;
                     if (clientPings.TryGetValue(player.Id, out existing) && existing != null)
@@ -3291,7 +3271,7 @@ namespace ElectricTrainsLan
                     wait.Sequence = pingSequence;
                     wait.SentAt = Time.realtimeSinceStartup;
                     clientPings[player.Id] = wait;
-                    server.Send(player.Id, Protocol.Ping(wait.Sequence));
+                    server.Send(player.SocketId, Protocol.Ping(wait.Sequence));
                 }
             }
             else if (Mode == LanMode.Client && client != null)
@@ -3317,7 +3297,7 @@ namespace ElectricTrainsLan
 
             if (Mode == LanMode.Host && server != null)
             {
-                server.Send(targetPlayerId, Protocol.Collision(targetPlayerId, targetSlot, targetWagonIndex, impactPoint));
+                SendToPlayer(targetPlayerId, Protocol.Collision(targetPlayerId, targetSlot, targetWagonIndex, impactPoint));
             }
             else if (Mode == LanMode.Client && client != null)
             {
@@ -4123,7 +4103,7 @@ namespace ElectricTrainsLan
 
             if (Mode == LanMode.Host && server != null)
             {
-                server.Send(targetPlayerId, msg);
+                SendToPlayer(targetPlayerId, msg);
             }
             else if (Mode == LanMode.Client && client != null)
             {
@@ -5020,6 +5000,11 @@ namespace ElectricTrainsLan
             GhostTrain ghost;
             if (ghosts == null || !ghosts.TryGetGhost(ownerId, slot, out ghost)) return;
             LanPlayer owner = FindPlayer(ownerId);
+            if (Reconnecting || owner?.Away == true)
+            {
+                SetStatus("Нет связи с владельцем поезда.");
+                return;
+            }
             if (!ghost.AccessOpen || (slot <= 15 && owner != null && !owner.AccessOpen))
             {
                 SetStatus("Владелец закрыл доступ к этому поезду.");
@@ -5034,7 +5019,7 @@ namespace ElectricTrainsLan
             lastClaimAt = now;
             if (Mode == LanMode.Host && server != null)
             {
-                server.Send(ownerId, Protocol.ClaimTrain(0, ownerId, slot));
+                SendToPlayer(ownerId, Protocol.ClaimTrain(0, ownerId, slot));
             }
             else if (Mode == LanMode.Client && client != null)
             {
@@ -5243,7 +5228,7 @@ namespace ElectricTrainsLan
             byte[] msg = Protocol.TransferTrain(transfer);
             if (Mode == LanMode.Host && server != null)
             {
-                server.Send(requesterId, msg);
+                SendToPlayer(requesterId, msg);
             }
             else if (Mode == LanMode.Client && client != null)
             {
@@ -5994,15 +5979,7 @@ namespace ElectricTrainsLan
             int curTarget = r.ReadInt32();
             int len = r.ReadUInt16();
             controls ctrl = controls.CTRL;
-            if (ctrl == null || ctrl.targets == null)
-            {
-                for (int i = 0; i < len; i++)
-                {
-                    int t = r.ReadInt32();
-                    if (t != -100) { r.ReadInt32(); r.ReadInt32(); r.ReadInt32(); r.ReadSingle(); r.ReadSingle(); r.ReadString(); r.ReadSingle(); r.ReadSingle(); }
-                }
-                return;
-            }
+            if (ctrl == null || ctrl.targets == null) return;
 
             for (int i = 0; i < len; i++)
             {
@@ -6488,7 +6465,7 @@ namespace ElectricTrainsLan
         {
             if (!IsConnected || !levelReady) return;
             controls ctrl = controls.CTRL;
-            if (ctrl != null && !LanPatches.IsGamePaused(ctrl) && Time.timeScale < 0.99f)
+            if (!Reconnecting && ctrl != null && !LanPatches.IsGamePaused(ctrl) && Time.timeScale < 0.99f)
             {
                 Time.timeScale = 1f;
                 AudioListener.pause = false;
@@ -6654,11 +6631,12 @@ namespace ElectricTrainsLan
             return null;
         }
 
-        private void AddChat(string sender, string text)
+        private void AddChat(int playerId, string sender, string text)
         {
             if (string.IsNullOrEmpty(text)) return;
             Chat.Add(new LanChatLine
             {
+                PlayerId = playerId,
                 Sender = Protocol.SafeName(sender),
                 Text = text,
                 Time = Time.realtimeSinceStartup

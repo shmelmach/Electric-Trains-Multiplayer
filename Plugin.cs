@@ -7,12 +7,12 @@ using UnityEngine;
 
 namespace ElectricTrainsLan
 {
-    [BepInPlugin(Guid, "Electric Trains LAN", "0.1.0")]
+    [BepInPlugin(Guid, "Electric Trains LAN", "0.10.0")]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.electrictrains.lan";
         public const string Name = "Electric Trains LAN";
-        public const string Version = "0.1.0";
+        public const string Version = "0.10.0";
 
         internal static Plugin Instance;
 
@@ -22,6 +22,7 @@ namespace ElectricTrainsLan
         internal static ConfigEntry<int> SnapshotRate;
         internal static ConfigEntry<float> InterpolationDelay;
         internal static ConfigEntry<bool> ShowNameTags;
+        internal static ConfigEntry<bool> DisableRandomEvents;
         internal static ConfigEntry<bool> Verbose;
 
         private GameObject lanObject;
@@ -46,6 +47,8 @@ namespace ElectricTrainsLan
                     new AcceptableValueRange<float>(0f, 0.5f)));
             ShowNameTags = Config.Bind("Interface", "ShowNameTags", true,
                 "Показывать имена игроков над чужими поездами.");
+            DisableRandomEvents = Config.Bind("Game", "DisableRandomEvents", true,
+                "Отключить новые случайные аварии, поломки и препятствия в комнате хоста.");
             Verbose = Config.Bind("Diagnostics", "Verbose", false,
                 "Подробный лог сетевых событий в LogOutput.log.");
 
@@ -62,6 +65,7 @@ namespace ElectricTrainsLan
             manager.InterpolationDelay = Mathf.Clamp(InterpolationDelay.Value, 0f, 0.5f);
             manager.ShowNameTags = ShowNameTags.Value;
             manager.Verbose = Verbose.Value;
+            manager.DisableRandomEvents = DisableRandomEvents.Value;
 
             lanObject.AddComponent<LanUI>();
 

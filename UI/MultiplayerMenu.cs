@@ -48,30 +48,20 @@ namespace ElectricTrainsLan
     public sealed class MultiplayerMenu : MonoBehaviour
     {
         private RectTransform freePlay, sidebar;
-        private Texture2D panelGradient;
-        private Button freeButton, startButton, fewer, more, access;
+        private readonly List<System.Action> restoreLayout = new List<System.Action>();
+        private Button freeButton, startButton, fewer, more, access, eventsButton;
         private bool accessOpen = true;
-        private Text accessText, startLabel, localIp;
+        private Text accessText, eventsText, startLabel, localIp;
         private string originalStart;
-        private int originalStartSize, originalMin, originalMax;
-        private bool originalBestFit;
         private string[] addresses;
         private int addressIndex;
         private InputField nickname, port, address;
         private Text capacity, feedback, joinText;
         private Font font;
-        private Vector3 normalScale;
-        private Vector2 normalPosition;
         private int maxPlayers;
         private bool open;
         private string error;
         private float openedAt;
-        private Canvas canvas;
-        private const float NetworkWidth = 325f, NetworkHeight = 537f;
-        private readonly List<(RectTransform rect, Rect box, Text text, int size)> layoutItems =
-            new List<(RectTransform, Rect, Text, int)>();
-        private Vector2 lastSize;
-        private float lastDensity;
         private static readonly Color Ink = new Color32(248, 255, 242, 255);
         private static readonly Color Gold = new Color32(255, 239, 51, 255);
         private static readonly Color Green = new Color32(0, 70, 32, 255);
@@ -147,81 +137,136 @@ namespace ElectricTrainsLan
             if (open || LanManager.Instance == null) return;
             freeButton.onClick.Invoke();
             if (!freePlay.gameObject.activeInHierarchy) return;
-            normalScale = freePlay.localScale;
-            normalPosition = freePlay.anchoredPosition;
             startLabel = startButton.GetComponentInChildren<Text>(true);
             if (startLabel != null)
             {
                 originalStart = startLabel.text;
-                originalStartSize = startLabel.fontSize;
-                originalBestFit = startLabel.resizeTextForBestFit;
-                originalMin = startLabel.resizeTextMinSize;
-                originalMax = startLabel.resizeTextMaxSize;
-                startLabel.resizeTextForBestFit = true;
-                startLabel.resizeTextMinSize = 10;
-                startLabel.resizeTextMaxSize = originalStartSize;
                 startLabel.text = "Создать игру";
             }
             if (sidebar == null) BuildSidebar();
-            lastSize = Vector2.zero;
+            FitFreePlay();
             openedAt = Time.realtimeSinceStartup;
             error = null;
             open = true;
             sidebar.gameObject.SetActive(true);
-            RefreshLayout();
         }
 
         internal void Leave()
         {
             if (!open) return;
             open = false;
-            freePlay.localScale = normalScale;
-            freePlay.anchoredPosition = normalPosition;
-            if (startLabel != null)
-            {
-                startLabel.text = originalStart;
-                startLabel.resizeTextForBestFit = originalBestFit;
-                startLabel.resizeTextMinSize = originalMin;
-                startLabel.resizeTextMaxSize = originalMax;
-            }
+            if (startLabel != null) startLabel.text = originalStart;
+            for (int i = restoreLayout.Count - 1; i >= 0; i--) restoreLayout[i]();
+            restoreLayout.Clear();
             sidebar.gameObject.SetActive(false);
             if (LanManager.Instance != null && LanManager.Instance.IsConnected)
                 LanManager.Instance.StopSession("Сессия закрыта");
         }
 
-        private void RefreshLayout()
+        // Panel_FreePlay_Menu is the native 1920 x 1080 reference rectangle.
+        // Its image already contains the header, map border and both gold bands.
+        // Keep it intact. All coordinates below share its Canvas scaling and pivot.
+        private RectTransform Place(string name, float x, float width = 0f, float scale = 1f)
         {
-            var parent = (RectTransform)transform;
-            float width = parent.rect.width, height = parent.rect.height;
-            if (width <= 0f || height <= 0f) return;
-            float density = Mathf.Max(0.01f, canvas.scaleFactor);
-            if (lastSize == parent.rect.size && lastDensity == density) return;
-            lastSize = parent.rect.size;
-            lastDensity = density;
-            float Snap(float v) => Mathf.Round(v * density) / density;
-            float reserved = Snap(Mathf.Clamp(height * NetworkWidth / (height * NetworkWidth + NetworkHeight * width),
-                0.235f, 0.32f) * width);
-            float factor = 1f - reserved / width;
-            freePlay.localScale = normalScale * factor;
-            Vector2 pivotPosition = (Vector2)freePlay.localPosition - freePlay.anchoredPosition + normalPosition;
-            Vector2 left = new Vector2(parent.rect.xMin, parent.rect.center.y);
-            freePlay.anchoredPosition = normalPosition + (left - pivotPosition) * (1f - factor);
-
-            // Match the native panel's top and bottom. Lay out in canvas units so
-            // InputField and its caret use the same physical pixels as the glyphs.
-            float panelHeight = Snap(height * factor);
-            sidebar.sizeDelta = new Vector2(reserved, panelHeight);
-            sidebar.anchoredPosition = new Vector2(0, -Snap((height - panelHeight) / 2f));
-            float sx = reserved / NetworkWidth, sy = panelHeight / NetworkHeight;
-            foreach (var item in layoutItems)
+            var rect = freePlay.Find(name) as RectTransform;
+            if (rect == null) return null;
+            var oldPosition = rect.anchoredPosition;
+            var oldSize = rect.sizeDelta;
+            var oldScale = rect.localScale;
+            var image = rect.GetComponent<Image>();
+            bool preserve = image != null && image.preserveAspect;
+            if (width > 0 && preserve) image.preserveAspect = false;
+            restoreLayout.Add(() =>
             {
-                Rect r = item.box;
-                float x = Snap(r.x * sx), y = Snap(r.y * sy);
-                item.rect.anchoredPosition = new Vector2(x, -y);
-                item.rect.sizeDelta = new Vector2(Snap(r.xMax * sx) - x, Snap(r.yMax * sy) - y);
-                if (item.text != null)
-                    item.text.fontSize = Mathf.Max(1, Mathf.RoundToInt(item.size * Mathf.Min(sx, sy)));
+                if (rect == null) return;
+                rect.sizeDelta = oldSize;
+                rect.anchoredPosition = oldPosition;
+                rect.localScale = oldScale;
+                if (image != null) image.preserveAspect = preserve;
+            });
+            if (width > 0) rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, width);
+            rect.localScale = oldScale * scale;
+            var pos = rect.localPosition;
+            pos.x = freePlay.rect.xMin + x;
+            rect.localPosition = pos;
+            return rect;
+        }
+
+        private void FitLabel(Text text, int maxSize)
+        {
+            if (text == null) return;
+            bool fit = text.resizeTextForBestFit;
+            int min = text.resizeTextMinSize, max = text.resizeTextMaxSize;
+            restoreLayout.Add(() =>
+            {
+                if (text == null) return;
+                text.resizeTextForBestFit = fit;
+                text.resizeTextMinSize = min;
+                text.resizeTextMaxSize = max;
+            });
+            text.resizeTextForBestFit = true;
+            text.resizeTextMinSize = 12;
+            text.resizeTextMaxSize = maxSize;
+        }
+
+        private void FitFreePlay()
+        {
+            var title = Place("Text_Name_FreePlay", 722, 1110);
+            if (title != null)
+            {
+                title.anchoredPosition += Vector2.down * 13f;
+                FitLabel(title.GetComponent<Text>(), 113);
             }
+            Place("Button_Next_FreePlay", 1328);
+            Place("Text_Task", 1096, 472);
+            Place("Text_Train", 1096, 472);
+            Place("Button_Next_Task", 1364);
+            Place("Button_Next_Train", 1364);
+            FitLabel(Place("Text_Description_FreePlay", 1096, 614)?.GetComponent<Text>(), 36);
+            Place("Image_Train_FreePlay", 1096, scale: 0.61f);
+            Place("Image_Train_FreePlay_Lock", 1096);
+            Place("Image_ASSET_LOAD", 1096);
+            Place("Button_Buy_Train", 1096, 614);
+            FitLabel(Place("Text_Unlock_by_Points", 1096, 614)?.GetComponent<Text>(), 28);
+
+            int i = 0;
+            foreach (string part in new[] { "Speed", "Power", "Brake" })
+            {
+                float x = 825 + i++ * 100;
+                FitLabel(Place("Text_" + part, x + 4, 94)?.GetComponent<Text>(), 18);
+                Place("Slider_" + part, x, 90);
+            }
+            FitLabel(Place("Text_Color", 1246, 330)?.GetComponent<Text>(), 18);
+            var selection = freePlay.Find("Image_Button_Color_Select") as RectTransform;
+            int picked = -1;
+            // Keep the user's current colour when leaving for normal free play.
+            restoreLayout.Add(() =>
+            {
+                if (picked >= 0 && selection != null)
+                    selection.position = freePlay.Find("Button_Color_" + (picked + 1)).position;
+            });
+            int selected = 0;
+            for (i = 0; i < 8; i++)
+            {
+                string name = "Button_Color_" + (i + 1);
+                var button = freePlay.Find(name) as RectTransform;
+                if (button != null && selection != null &&
+                    Mathf.Abs(button.localPosition.x - selection.localPosition.x) < 1f) selected = i;
+                Place(name, 1099 + i * 42, 37);
+            }
+            Place("Image_Button_Color_Select", 1099 + selected * 42, 37);
+            restoreLayout.Add(() =>
+            {
+                if (selection != null) picked = Mathf.Clamp(Mathf.RoundToInt(
+                    (selection.localPosition.x - freePlay.rect.xMin - 1099f) / 42f), 0, 7);
+            });
+
+            // Five actions on the same baseline with 12-unit gaps.
+            FitLabel(Place("Button_Back_from_FreePlay", 198, 280)?.GetComponentInChildren<Text>(true), 54);
+            FitLabel(Place("Button_Options_FreePlay", 509, 318)?.GetComponentInChildren<Text>(true), 54);
+            FitLabel(Place("Button_Load_FreePlay", 832, 304)?.GetComponentInChildren<Text>(true), 54);
+            Place("Button_Start_FreePlay", 1204, 416);
+            FitLabel(startLabel, 54);
         }
 
         private bool Configure(bool connecting)
@@ -280,14 +325,14 @@ namespace ElectricTrainsLan
         {
             if (!open) return;
             if (!freePlay.gameObject.activeSelf) { Leave(); return; }
-            RefreshLayout();
             var lan = LanManager.Instance;
             bool idle = !lan.IsConnected;
             nickname.interactable = port.interactable = address.interactable = idle;
             fewer.interactable = idle && maxPlayers > 2;
             more.interactable = idle && maxPlayers < 8;
             if (startLabel != null && startLabel.text != "Создать игру") startLabel.text = "Создать игру";
-            access.interactable = idle;
+            access.interactable = eventsButton.interactable = idle;
+            eventsText.text = lan.DisableRandomEvents ? "Случайные события выкл." : "Случайные события вкл.";
             accessText.text = accessOpen ? "Доступ к поезду открыт" : "Доступ к поезду закрыт";
             capacity.text = maxPlayers.ToString();
             joinText.text = idle ? "Подключиться" : "Отключиться";
@@ -311,7 +356,6 @@ namespace ElectricTrainsLan
         private RectTransform Tile(string name, float x, float y, float w, float h, Color color)
         {
             var rect = Box(sidebar, name, x, y, w, h);
-            layoutItems.Add((rect, new Rect(x, y, w, h), null, 0));
             rect.gameObject.AddComponent<Image>().color = color;
             return rect;
         }
@@ -321,9 +365,11 @@ namespace ElectricTrainsLan
         {
             var rect = Box(owner, "Label", x, y, w, h);
             var label = rect.gameObject.AddComponent<Text>();
-            if (sidebar != null) layoutItems.Add((rect, new Rect(x, y, w, h), label, size));
             label.font = font;
             label.fontSize = size;
+            label.resizeTextForBestFit = true;
+            label.resizeTextMinSize = Mathf.Max(12, size / 2);
+            label.resizeTextMaxSize = size;
             label.fontStyle = bold ? FontStyle.Bold : FontStyle.Normal;
             label.alignment = centre ? TextAnchor.MiddleCenter : TextAnchor.MiddleLeft;
             label.color = color;
@@ -363,9 +409,10 @@ namespace ElectricTrainsLan
 
         private InputField Field(string title, string initial, float x, float y, float w, int limit)
         {
-            var rect = Tile(title, x, y, w, 41, FieldGreen);
-            Tile(title + "_Line", x, y + 40, w, 1, Gold).GetComponent<Image>().raycastTarget = false;
-            var text = Label(rect, "", 9, 0, w - 18, 40, 21, Ink);
+            var rect = Tile(title, x, y, w, 49, FieldGreen);
+            Tile(title + "_Line", x, y + 47, w, 2, Gold).GetComponent<Image>().raycastTarget = false;
+            var text = Label(rect, "", 10, 0, w - 20, 46, 30, Ink);
+            text.resizeTextForBestFit = false;
             text.horizontalOverflow = HorizontalWrapMode.Overflow;
             var field = rect.gameObject.AddComponent<InputField>();
             field.targetGraphic = rect.GetComponent<Image>();
@@ -383,41 +430,15 @@ namespace ElectricTrainsLan
             localIp.text = addresses[addressIndex];
         }
 
-        private void OnDestroy()
-        {
-            if (panelGradient != null) Destroy(panelGradient);
-        }
-
         private void BuildSidebar()
         {
             var lan = LanManager.Instance;
             maxPlayers = lan.MaxPlayers;
-            canvas = GetComponentInParent<Canvas>().rootCanvas;
             var description = freePlay.Find("Text_Description_FreePlay")?.GetComponent<Text>();
             var heading = freePlay.Find("Text_Name_FreePlay")?.GetComponent<Text>();
             if (description != null && description.font != null) font = description.font;
-            sidebar = Box(transform, "Panel_Multiplayer", 0, 0, NetworkWidth, NetworkHeight);
-            sidebar.SetSiblingIndex(freePlay.GetSiblingIndex() + 1);
-            sidebar.anchorMin = sidebar.anchorMax = sidebar.pivot = Vector2.one;
-            const int width = 129;
-            panelGradient = new Texture2D(width, 1, TextureFormat.RGBA32, false)
-            {
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Bilinear
-            };
-            var colors = new Color32[width];
-            for (int x = 0; x < width; x++)
-            {
-                float distance = Mathf.Abs(2f * x / (width - 1) - 1f);
-                colors[x] = Color32.Lerp(new Color32(4, 88, 34, 255), new Color32(0, 39, 15, 255),
-                    Mathf.SmoothStep(0f, 1f, distance));
-            }
-            panelGradient.SetPixels32(colors);
-            panelGradient.Apply(false, true);
-            sidebar.gameObject.AddComponent<RawImage>().texture = panelGradient;
-            Tile("Header", 0, 0, 325, 89, new Color32(4, 17, 4, 166));
-            Tile("Divider", 0, 0, 2, 537, new Color32(1, 28, 12, 255));
-            var title = Label(sidebar, "Мультиплеер", 6, 0, 313, 89, 36, Gold, true, true);
+            sidebar = Box(freePlay, "Panel_Multiplayer", 1424, 0, 440, 1080);
+            var title = Label(sidebar, "Мультиплеер", 0, 0, 440, 184, 70, Gold, true, true);
             if (heading != null)
             {
                 title.font = heading.font;
@@ -425,35 +446,45 @@ namespace ElectricTrainsLan
                 title.color = heading.color;
             }
 
-            Tile("Player", 12, 102, 194, 45, new Color32(255, 202, 36, 255));
-            Tile("Port", 208, 102, 105, 45, new Color32(255, 202, 36, 255));
-            Label(sidebar, "ИМЯ ИГРОКА", 12, 102, 194, 45, 19, Green, true, true);
-            Label(sidebar, "ПОРТ", 208, 102, 105, 45, 19, Green, true, true);
-            nickname = Field("Nickname", lan.PlayerName, 12, 148, 194, 24);
-            port = Field("PortNumber", lan.Port.ToString(), 208, 148, 105, 5);
+            // Native arrow hit boxes extend beyond their icons. Keep clicks in
+            // the LAN column off those buttons, leaving the difficulty row clear.
+            Tile("PlayerInputArea", 0, 204, 440, 333, Color.clear);
+            Tile("HostInputArea", 0, 607, 440, 267, Color.clear);
+            Color rule = new Color32(0, 55, 22, 135);
+            Tile("TaskDivider", 0, 204, 2, 333, rule);
+            Tile("TrainDivider", 0, 607, 2, 267, rule);
+            Tile("PortDivider", 286, 204, 2, 92, rule);
+            Label(sidebar, "ИМЯ ИГРОКА", 8, 204, 270, 92, 33, Green, true, true);
+            Label(sidebar, "ПОРТ", 290, 204, 150, 92, 33, Green, true, true);
+            nickname = Field("Nickname", lan.PlayerName, 12, 305, 268, 24);
+            port = Field("PortNumber", lan.Port.ToString(), 292, 305, 136, 5);
             port.characterValidation = InputField.CharacterValidation.Integer;
 
-            Label(sidebar, "Лимит игроков", 14, 197, 161, 41, 19, Ink);
-            fewer = ActionButton("−", 175, 197, 42, 41, 26, () => maxPlayers = Mathf.Max(2, maxPlayers - 1));
-            capacity = Label(sidebar, "", 217, 197, 54, 41, 23, Gold, true, true);
-            more = ActionButton("+", 271, 197, 42, 41, 26, () => maxPlayers = Mathf.Min(8, maxPlayers + 1));
-            access = ActionButton("Доступ к поезду", 12, 245, 301, 44, 19, () => accessOpen = !accessOpen);
+            Label(sidebar, "Лимит игроков", 16, 360, 238, 50, 29, Ink);
+            fewer = ActionButton("−", 260, 360, 50, 50, 34, () => maxPlayers = Mathf.Max(2, maxPlayers - 1));
+            capacity = Label(sidebar, "", 310, 360, 68, 50, 33, Gold, true, true);
+            more = ActionButton("+", 378, 360, 50, 50, 34, () => maxPlayers = Mathf.Min(8, maxPlayers + 1));
+            access = ActionButton("Доступ к поезду", 12, 416, 416, 51, 28, () => accessOpen = !accessOpen);
             accessText = access.GetComponentInChildren<Text>();
+            eventsButton = ActionButton("Случайные события", 12, 473, 416, 51, 28, () =>
+            {
+                lan.DisableRandomEvents = !lan.DisableRandomEvents;
+                Plugin.DisableRandomEvents.Value = lan.DisableRandomEvents;
+            });
+            eventsText = eventsButton.GetComponentInChildren<Text>();
 
-            Tile("HostAddress", 12, 302, 301, 45, Gold);
-            Label(sidebar, "ВАШ IP", 17, 302, 80, 45, 17, Green, true, true);
+            Label(sidebar, "ВАШ IP", 9, 607, 113, 92, 28, Green, true, true);
             addresses = (LanUI.Instance?.LocalAddresses ?? "").Split(new[] { ", " },
                 System.StringSplitOptions.RemoveEmptyEntries);
-            localIp = Label(sidebar, addresses.Length > 0 ? addresses[0] : "—", 99, 302, 171, 45, 19, Green, true, true);
-            if (addresses.Length > 1)
-                ActionButton("›", 271, 302, 42, 45, 30, () => StepIp(1));
+            localIp = Label(sidebar, addresses.Length > 0 ? addresses[0] : "—", 124, 607,
+                addresses.Length > 1 ? 249 : 308, 92, 31, Green, true, true);
+            if (addresses.Length > 1) ActionButton("›", 378, 627, 50, 52, 40, () => StepIp(1));
 
-            Label(sidebar, "IP хоста", 14, 355, 93, 41, 19, Ink);
-            address = Field("Host", lan.JoinAddress, 105, 355, 208, 64);
-            feedback = Label(sidebar, "", 12, 397, 301, 51, 16, Ink, false, true);
-            var join = ActionButton("Подключиться", 12, 450, 301, 70, 30, Connect, true);
+            Label(sidebar, "IP хоста", 16, 722, 123, 49, 29, Ink);
+            address = Field("Host", lan.JoinAddress, 143, 722, 285, 64);
+            feedback = Label(sidebar, "", 12, 777, 416, 91, 24, Ink, false, true);
+            var join = ActionButton("Подключиться", 0, 904, 438, 142, 54, Connect, true);
             joinText = join.GetComponentInChildren<Text>();
         }
     }
 }
-

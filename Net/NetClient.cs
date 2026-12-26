@@ -109,10 +109,16 @@ namespace ElectricTrainsLan.Net
             return events.TryDequeue(out ev);
         }
 
-        public void Stop()
+        public void Stop(byte[] goodbye = null)
         {
             userStopped = true;
             if (!running && tcp == null) return;
+            if (running && goodbye != null)
+            {
+                Send(goodbye);
+                sendQueue.Complete(true);
+                writerThread?.Join(120);
+            }
             running = false;
             sendQueue.Complete(false);
             try { if (tcp != null) tcp.Close(); } catch { }

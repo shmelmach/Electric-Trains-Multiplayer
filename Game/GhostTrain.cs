@@ -95,7 +95,7 @@ namespace ElectricTrainsLan.Game
         private MainTrain fallbackTemplate;
         private string currentTrainName = "";
         private string[] currentVisualNames = new string[0];
-        private bool collidersArmed;
+        private bool collidersArmed, suspended;
         private bool hasLightState;
         private bool lastHeadlights;
         private bool lastInsideLights;
@@ -158,8 +158,11 @@ namespace ElectricTrainsLan.Game
                 }
             }
 
-            if (!tooClose) return;
+            if (tooClose) DisarmColliders();
+        }
 
+        private void DisarmColliders()
+        {
             collidersArmed = false;
             for (int i = 0; i < wagons.Count; i++)
             {
@@ -352,6 +355,15 @@ namespace ElectricTrainsLan.Game
             fallbackTemplate = template;
         }
 
+        internal bool TryGetLatest(out PlayerSnapshot snapshot) => buffer.TryGetLatest(out snapshot);
+
+        internal void Suspend()
+        {
+            suspended = true;
+            CurrentSpeed = 0f;
+            foreach (var wagon in wagons) wagon.Velocity = Vector3.zero;
+        }
+
         public void Apply(PlayerSnapshot snapshot)
         {
             if (snapshot == null || snapshot.Wagons == null || snapshot.Wagons.Length == 0)
@@ -360,6 +372,12 @@ namespace ElectricTrainsLan.Game
                 return;
             }
 
+            if (suspended)
+            {
+                suspended = false;
+                buffer.Clear();
+                DisarmColliders();
+            }
             if (NeedsRebuild(snapshot))
             {
                 RebuildWagons(snapshot);
@@ -423,7 +441,8 @@ namespace ElectricTrainsLan.Game
             // The game attaches its map arrow to the leading rigidbody, whereas LAN
             // transmits the visual child. Its forward axis may be reversed independently.
             bool reset = !buffer.TryGetLatest(out latest) || latest.Wagons == null ||
-                snapshot.Wagons.Length != latest.Wagons.Length || snapshot.Reversed != latest.Reversed;
+                snapshot.Wagons.Length != latest.Wagons.Length || snapshot.Reversed != latest.Reversed ||
+                snapshot.ReceivedAt - latest.ReceivedAt > 2f;
             if (!reset)
             {
                 var head = snapshot.Wagons[0];
@@ -662,7 +681,7 @@ namespace ElectricTrainsLan.Game
             Color c;
             if (TrainSlot == 0)
             {
-                c = Collided ? new Color(0.75f, 0.2f, 0.1f, 1f) : new Color(0.15f, 0.9f, 1f, 1f);
+                c = PlayerColors.For(PlayerId);
             }
             else if (Collided)
             {
@@ -775,6 +794,7 @@ namespace ElectricTrainsLan.Game
 
         public void Update()
         {
+            if (suspended) return;
             PlayerSnapshot from;
             PlayerSnapshot to;
             float t;
@@ -953,7 +973,8 @@ namespace ElectricTrainsLan.Game
                 for (int i = 0; i < snapshot.Wagons.Length; i++)
                 {
                     string incoming = i < snapshot.WagonVisualNames.Length ? (snapshot.WagonVisualNames[i] ?? "") : "";
-                    if (!string.Equals(currentVisualNames[i], incoming, StringComparison.Ordinal)) return true;
+                    if (wagons[i].Container == null ||
+                        !string.Equals(currentVisualNames[i], incoming, StringComparison.Ordinal)) return true;
                 }
             }
             return false;
@@ -1928,6 +1949,11 @@ namespace ElectricTrainsLan.Game
                     Rigidbody ovRb = ov.attachedRigidbody;
                     if (ovRb != null)
                     {
+                        // A parked train from a save can have a disabled MainTrain
+                        // but active FreeTrain physics. Never arm inside its cars.
+                        var tc = ovRb.GetComponent<TrainCollisionMain>();
+                        if (tc != null && tc.collision_type == 1 && tc.ftcur != null &&
+                            tc.ftcur.isActiveAndEnabled) return;
                         for (int j = 0; j < localCount; j++)
                         {
                             if (local.wagon[j] == ovRb)

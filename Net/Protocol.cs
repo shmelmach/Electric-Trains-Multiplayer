@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 11;
+        public const byte Version = 12;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -54,6 +54,15 @@ namespace ElectricTrainsLan.Net
         public const byte MsgCoupled = 37;
         public const byte MsgTraffic = 38;
         public const byte MsgAiCommand = 39;
+
+        public const byte MsgLeave = 40;
+        public const byte MsgAway = 41;
+        public const byte MsgAudit = 42;
+        public const byte MsgResync = 43;
+        public const byte MsgAiAudit = 44;
+        public const byte MsgSessionEnd = 45;
+
+        public const byte MsgRepairState = 46;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
@@ -144,7 +153,8 @@ namespace ElectricTrainsLan.Net
             return (payload != null && payload.Length > 0) ? payload[0] : (byte)0;
         }
 
-        public static byte[] Hello(string name, ushort spawnLength, bool electric, byte powerType)
+        public static byte[] Hello(string name, ushort spawnLength, bool electric, byte powerType,
+            string resumeKey = "", int loadId = 0)
         {
             return Build(MsgHello, w =>
             {
@@ -153,16 +163,21 @@ namespace ElectricTrainsLan.Net
                 w.Write(spawnLength);
                 w.Write(electric);
                 w.Write(powerType);
+                w.Write(resumeKey);
+                w.Write(loadId);
             });
         }
 
-        public static byte[] Welcome(int playerId, string hostName)
+        public static byte[] Welcome(int playerId, string hostName, string resumeKey, bool resumed, bool disableEvents)
         {
             return Build(MsgWelcome, w =>
             {
                 w.Write(playerId);
                 w.Write(SafeName(hostName));
                 w.Write(Version);
+                w.Write(resumeKey);
+                w.Write(resumed);
+                w.Write(disableEvents);
             });
         }
 
@@ -171,16 +186,9 @@ namespace ElectricTrainsLan.Net
             return Build(MsgSave, w => w.Write(gzipJson));
         }
 
-        // Earlier v11 builds read only the fixed fields and ignore this optional suffix.
-        public static int ReadLoadId(BinaryReader reader)
-        {
-            return reader.BaseStream.Position == reader.BaseStream.Length ? 0 : reader.ReadInt32();
-        }
+        public static byte[] Ready(int loadId) => Build(MsgReady, w => w.Write(loadId));
 
-        public static byte[] Ready(int loadId)
-        {
-            return Build(MsgReady, w => { if (loadId != 0) w.Write(loadId); });
-        }
+        public static byte[] Away(int playerId) => Build(MsgAway, w => w.Write(playerId));
 
         public static byte[] PlayerJoined(int playerId, string name, bool isHost)
         {
@@ -243,6 +251,82 @@ namespace ElectricTrainsLan.Net
         public static byte[] State(PlayerSnapshot snapshot)
         {
             return Build(MsgState, w => WriteSnapshotBody(w, snapshot));
+        }
+
+        public static byte[] RepairState(PlayerSnapshot snapshot) =>
+            Build(MsgRepairState, w => WriteSnapshotBody(w, snapshot));
+
+        // Compare the same sender tick, never a delayed render transform. A short
+        // gap is normal when the send queue combines movement updates.
+        internal readonly struct TrainCheck
+        {
+            private readonly float stamp;
+            private readonly int count, signature;
+
+            internal TrainCheck(BinaryReader reader)
+            {
+                stamp = reader.ReadSingle();
+                count = reader.ReadUInt16();
+                signature = reader.ReadInt32();
+                if (count < 1 || count > MaxWagons) throw new InvalidDataException("Audit wagon count");
+            }
+
+            internal bool Matches(PlayerSnapshot state, int renderedCount)
+            {
+                if (state.Wagons.Length != count || renderedCount != count) return false;
+                if (state.SenderTime != stamp) return stamp - state.SenderTime < 1.5f;
+                return Signature(state, count) == signature;
+            }
+        }
+
+        private static int Signature(PlayerSnapshot state, int count)
+        {
+            unchecked
+            {
+                int value = (state.Collided ? 1 : 0) | (state.Reversed ? 2 : 0);
+                foreach (char ch in state.TrainName ?? "") value = value * 31 + ch;
+                for (int i = 0; i < count; i++)
+                {
+                    if (state.WagonVisualNames != null && i < state.WagonVisualNames.Length)
+                        foreach (char ch in state.WagonVisualNames[i] ?? "") value = value * 31 + ch;
+                    var car = state.Wagons[i];
+                    value = value * 31 + car.Cargo;
+                    value = value * 31 + (int)(car.Position.x * 10);
+                    value = value * 31 + (int)(car.Position.y * 10);
+                    value = value * 31 + (int)(car.Position.z * 10);
+                }
+                return value;
+            }
+        }
+
+        internal static byte[] Audit(int owner, ICollection<PlayerSnapshot> states) =>
+            Build(MsgAudit, w =>
+            {
+                w.Write(owner);
+                w.Write((ushort)states.Count);
+                foreach (var state in states)
+                {
+                    int count = Math.Min(MaxWagons, state.Wagons.Length);
+                    w.Write(state.TrainSlot);
+                    w.Write(state.SenderTime);
+                    w.Write((ushort)count);
+                    w.Write(Signature(state, count));
+                }
+            });
+
+        internal static Dictionary<byte, TrainCheck> ReadAudit(BinaryReader reader)
+        {
+            int count = reader.ReadUInt16();
+            if (count > 251) throw new InvalidDataException("Audit slot count");
+            var result = new Dictionary<byte, TrainCheck>(count);
+            for (int i = 0; i < count; i++)
+            {
+                byte slot = reader.ReadByte();
+                if (slot > 250 || result.ContainsKey(slot)) throw new InvalidDataException("Audit slot");
+                result.Add(slot, new TrainCheck(reader));
+            }
+            if (!result.ContainsKey(0)) throw new InvalidDataException("Missing active train");
+            return result;
         }
 
         private static void WriteSnapshotBody(BinaryWriter w, PlayerSnapshot snapshot)
@@ -799,7 +883,8 @@ namespace ElectricTrainsLan.Net
             return Build(MsgRequestRestart, null);
         }
 
-        public static byte[] AssignSpawn(int cur, int increment, UnityEngine.Vector3 pos, UnityEngine.Vector3 posForReverse, int loadId)
+        public static byte[] AssignSpawn(int cur, int increment, UnityEngine.Vector3 pos, UnityEngine.Vector3 posForReverse,
+            int loadId, List<(string name, int id)> parked)
         {
             return Build(MsgAssignSpawn, w =>
             {
@@ -812,6 +897,12 @@ namespace ElectricTrainsLan.Net
                 w.Write(posForReverse.y);
                 w.Write(posForReverse.z);
                 w.Write(loadId);
+                w.Write((byte)parked.Count);
+                foreach (var item in parked)
+                {
+                    w.Write(item.name);
+                    w.Write(item.id);
+                }
             });
         }
 
@@ -865,7 +956,8 @@ namespace ElectricTrainsLan.Net
                 for (int i = 0; i < len; i++)
                 {
                     Targets t = targets[i];
-                    if (t == null)
+                    // The client treats -100 as an empty slot and reads no further fields.
+                    if (t == null || t.type == -100)
                     {
                         w.Write(-100);
                         continue;

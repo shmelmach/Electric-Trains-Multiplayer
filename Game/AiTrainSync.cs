@@ -130,6 +130,15 @@ namespace ElectricTrainsLan.Game
             lastClientApplyTime = 0f;
         }
 
+        internal void ResetInterpolation()
+        {
+            foreach (var entry in list)
+            {
+                entry.ResetMotion = true;
+                entry.Buffer.Clear();
+            }
+        }
+
         public void RequestImmediateScan()
         {
             nextScanAt = 0f;
@@ -191,6 +200,32 @@ namespace ElectricTrainsLan.Game
             List<AiSpawnData> result = new List<AiSpawnData>(pendingSpawnBroadcasts);
             pendingSpawnBroadcasts.Clear();
             return result;
+        }
+
+        internal byte[] DynamicInventory() => Net.Protocol.Build(Net.Protocol.MsgAiAudit, w =>
+        {
+            foreach (var entry in list)
+            {
+                var train = entry.Train;
+                if (entry.SpawnAnnounced && train != null && train.isActiveAndEnabled && !train.train_hidden)
+                    w.Write(entry.Name);
+            }
+        });
+
+        internal bool ReconcileDynamicAi(System.IO.BinaryReader reader)
+        {
+            var active = new HashSet<string>(StringComparer.Ordinal);
+            while (reader.BaseStream.Position < reader.BaseStream.Length)
+                active.Add(reader.ReadString());
+            bool missing = false;
+            foreach (var name in active)
+                if (!byName.TryGetValue(name, out var item) || item.Train == null) missing = true;
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                var entry = list[i];
+                if (entry.DynamicWagons != null && !active.Contains(entry.Name)) RemovePuppet(entry);
+            }
+            return missing;
         }
 
         public List<AiSpawnData> GetAllDynamicSpawns()
