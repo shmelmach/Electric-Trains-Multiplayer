@@ -59,7 +59,6 @@
 Дополнительные настройки мода находятся в `BepInEx\config\com.electrictrains.lan.cfg`.
 
 ## Сборка из исходников
-
 Разместите папку `LANMod` в корне игры. Установите .NET SDK и выполните из папки `LANMod` команду
 
 ```powershell
