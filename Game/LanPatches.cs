@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
+using Incident = ElectricTrainsLan.LanManager.Dispatch.Incident;
 
 namespace ElectricTrainsLan.Game
 {
@@ -759,22 +760,23 @@ namespace ElectricTrainsLan.Game
             }
         }
 
-        private static bool SuppressRandomEvent(bool hostOnly)
+        private static bool SuppressRandomEvent(Incident kind)
         {
             var lan = LanManager.Instance;
             return lan != null && lan.IsConnected &&
-                (lan.DisableRandomEvents || (hostOnly && lan.Mode == LanManager.LanMode.Client));
+                (lan.DisableRandomEvents || !lan.IsLevelReady || lan.Mode == LanManager.LanMode.Client ||
+                 lan.Jobs.Overrides(kind) || lan.Jobs.InUse(kind));
         }
 
         // A host can start LAN via F8 while a vanilla generator is already
         // waiting. Check again at each step, including after a long timer.
-        private static System.Collections.IEnumerator GuardEvent(System.Collections.IEnumerator source, bool hostOnly)
+        private static System.Collections.IEnumerator GuardEvent(System.Collections.IEnumerator source, Incident kind)
         {
             try
             {
                 while (true)
                 {
-                    if (SuppressRandomEvent(hostOnly))
+                    if (SuppressRandomEvent(kind))
                     {
                         yield return new WaitForSeconds(1f);
                         continue;
@@ -788,18 +790,22 @@ namespace ElectricTrainsLan.Game
 
         [HarmonyPostfix, HarmonyPatch(typeof(TrackDamage), "GenerateRandomTrackDamage")]
         private static void DamageGenerator(ref System.Collections.IEnumerator __result) =>
-            __result = SuppressRandomEvent(true) ? EmptyCoroutine() : GuardEvent(__result, true);
+            __result = SuppressRandomEvent(Incident.Track) ? EmptyCoroutine() : GuardEvent(__result, Incident.Track);
 
         [HarmonyPostfix, HarmonyPatch(typeof(OverheadWireDamage), "GenerateRandomOverheadWireDamage")]
         private static void WireGenerator(ref System.Collections.IEnumerator __result) =>
-            __result = SuppressRandomEvent(true) ? EmptyCoroutine() : GuardEvent(__result, true);
+            __result = SuppressRandomEvent(Incident.Wire) ? EmptyCoroutine() : GuardEvent(__result, Incident.Wire);
 
         [HarmonyPostfix, HarmonyPatch(typeof(controls), "Breakdown_Coroutine")]
         private static void TrainFailureGenerator(ref System.Collections.IEnumerator __result) =>
-            __result = GuardEvent(__result, false);
+            __result = GuardEvent(__result, Incident.Engine);
+
+        [HarmonyPostfix, HarmonyPatch(typeof(controls), "BreakWheelsOnBrake")]
+        private static void PendingWheelFailure(ref System.Collections.IEnumerator __result) =>
+            __result = GuardEvent(__result, Incident.Engine);
 
         [HarmonyPrefix, HarmonyPatch(typeof(TrainChecker), "crash_train")]
-        private static bool AllowRandomAiCrash() => !SuppressRandomEvent(true);
+        private static bool AllowRandomAiCrash() => !SuppressRandomEvent(Incident.Ai);
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(MainTrain), "connect")]
@@ -883,15 +889,15 @@ namespace ElectricTrainsLan.Game
 
         [HarmonyPostfix, HarmonyPatch(typeof(TrackRoughness), "GenerateRandomTrackRoughness")]
         private static void RoughnessGenerator(ref System.Collections.IEnumerator __result) =>
-            __result = SuppressRandomEvent(true) ? EmptyCoroutine() : GuardEvent(__result, true);
+            __result = SuppressRandomEvent(Incident.Roughness) ? EmptyCoroutine() : GuardEvent(__result, Incident.Roughness);
 
         [HarmonyPostfix, HarmonyPatch(typeof(Snowdrifts), "RandomSnowdriftsGenerator")]
         private static void SnowGenerator(ref System.Collections.IEnumerator __result) =>
-            __result = GuardEvent(__result, true);
+            __result = GuardEvent(__result, Incident.Snow);
 
         [HarmonyPostfix, HarmonyPatch(typeof(RailDirtGenerator), "RandomRaildirtGenerator")]
         private static void DirtGenerator(ref System.Collections.IEnumerator __result) =>
-            __result = GuardEvent(__result, true);
+            __result = GuardEvent(__result, Incident.Dirt);
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(controls), "SetRandomPositionsOfFreetrains")]
@@ -1173,6 +1179,11 @@ namespace ElectricTrainsLan.Game
 
             if (manager.Mode == LanManager.LanMode.Host && __instance != null && __instance.enabled && !__instance.train_hidden)
             {
+                if (manager.Jobs.Dark && __instance.is_electric && !__instance.train_collided)
+                {
+                    __instance.speed = Mathf.MoveTowards(__instance.speed, 0, 1.5f * Time.fixedDeltaTime);
+                    if (__instance.speed <= .001f) { __instance.calc_speed = 0; return false; }
+                }
                 float limit = 1440000f;
                 if (DummyDistToMainField != null)
                 {

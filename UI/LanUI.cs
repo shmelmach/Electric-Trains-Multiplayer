@@ -11,7 +11,7 @@ namespace ElectricTrainsLan
     /// F8 overlay: session setup, player list, ping and chat.
     /// </summary>
     [DefaultExecutionOrder(-500)]
-    public class LanUI : MonoBehaviour
+    public partial class LanUI : MonoBehaviour
     {
         public static LanUI Instance;
 
@@ -86,11 +86,21 @@ namespace ElectricTrainsLan
 
             var lan = LanManager.Instance;
             if (lan == null) return;
-            if (quickChat && (!lan.IsLevelReady || lan.Reconnecting)) CloseOverlay();
+            if ((quickChat || missionMenu) && (!lan.IsLevelReady || lan.Reconnecting)) CloseOverlay();
             if (Input.GetKeyDown(KeyCode.F8))
             {
-                if (quickChat) CloseOverlay();
+                if (quickChat || missionMenu) CloseOverlay();
                 ToggleOverlay();
+            }
+            else if (!quickChat && Input.GetKeyDown(KeyCode.J))
+            {
+                if (missionMenu) CloseOverlay();
+                else if (!OverlayOpen && lan.IsLevelReady && !lan.Reconnecting &&
+                    controls.CTRL.keyboard_input_enabled && !Game.LanPatches.IsGamePaused(controls.CTRL))
+                {
+                    ToggleOverlay();
+                    missionMenu = true;
+                }
             }
             else if (!OverlayOpen && !quickChat && lan.IsLevelReady && !lan.Reconnecting &&
                      controls.CTRL.keyboard_input_enabled && !Game.LanPatches.IsGamePaused(controls.CTRL) &&
@@ -106,7 +116,8 @@ namespace ElectricTrainsLan
             if (OverlayOpen)
             {
                 FreeCursor();
-                HandlePendingAction();
+                if (missionMenu) HandleMissionClick(lan);
+                else HandlePendingAction();
             }
             int count = lan.Chat.Count;
             float stamp = count == 0 ? -1f : lan.Chat[count - 1].Time;
@@ -132,6 +143,9 @@ namespace ElectricTrainsLan
 
         public void CloseOverlay()
         {
+            missionMenu = false;
+            editChances = gameEventsTab = false;
+            missionClick = -1;
             quickChat = false;
             pendingAction = ActionNone;
             OverlayOpen = false;
@@ -279,6 +293,12 @@ namespace ElectricTrainsLan
             GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity,
                 new Vector3(scale, scale, 1f));
 
+            if (missionMenu)
+            {
+                DrawMissions(manager, Screen.width / scale, Screen.height / scale);
+                GUI.matrix = oldMatrix;
+                return;
+            }
             if (!OverlayOpen)
             {
                 DrawHud(manager, Screen.width / scale, Screen.height / scale);
@@ -310,7 +330,7 @@ namespace ElectricTrainsLan
             DrawChat(manager);
 
             GUILayout.Space(4f);
-            GUILayout.Label("F8 — закрыть меню     T — быстрый чат     Enter — отправить", smallStyle);
+            GUILayout.Label("F8 — меню     J — события     Tab — игроки     T — чат", smallStyle);
 
             GUILayout.EndArea();
             GUI.matrix = oldMatrix;
@@ -359,6 +379,16 @@ namespace ElectricTrainsLan
             DrawSignal(label, quality, tint, Screen.width / width);
             if (absent != null) DrawBanner(width, absent + " потерял связь", new Color(1f, 0.65f, 0.45f));
 
+            if (!quickChat && Input.GetKey(KeyCode.Tab) && controls.CTRL.keyboard_input_enabled &&
+                !Game.LanPatches.IsGamePaused(controls.CTRL))
+            {
+                if (Event.current.type == EventType.Repaint) DrawPlayers(lan, width, height);
+                return;
+            }
+
+            if (controls.CTRL.minimap_enabled && Event.current.type == EventType.Repaint)
+                DrawMissionMap(lan, width, height);
+            if (!quickChat) DrawDutyHint(lan, width, height);
             const float size = 515f;
             float bottom = height - 108f;
             if (quickChat)
@@ -471,12 +501,7 @@ namespace ElectricTrainsLan
                 GUILayout.Label("Мой IP: " + localAddresses, smallStyle);
             }
 
-            bool disable = !GUILayout.Toggle(!manager.DisableRandomEvents, " Случайные события у хоста");
-            if (disable != manager.DisableRandomEvents)
-            {
-                manager.DisableRandomEvents = disable;
-                Plugin.DisableRandomEvents.Value = disable;
-            }
+            if (GUILayout.Button(manager.Jobs.ModeLabel)) manager.Jobs.CycleMode();
 
             GUILayout.Space(8f);
             GUILayout.BeginHorizontal();
@@ -506,6 +531,11 @@ namespace ElectricTrainsLan
 
             if (manager.Mode == LanManager.LanMode.Host)
             {
+                if (manager.IsLevelReady && GUILayout.Button("Настройки событий   •   Вероятности", GUILayout.Height(28f)))
+                {
+                    missionMenu = editChances = true;
+                    gameEventsTab = false;
+                }
                 if (!string.IsNullOrEmpty(localAddresses))
                 {
                     GUILayout.Label("Ваш IP: " + localAddresses + "  порт " + manager.Port, smallStyle);

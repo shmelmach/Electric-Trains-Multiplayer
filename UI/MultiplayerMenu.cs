@@ -45,7 +45,7 @@ namespace ElectricTrainsLan
 
     // One instance per menu canvas. Use the actual free-play controls and their
     // normal validation, unlock checks, save selection and scene loading.
-    public sealed class MultiplayerMenu : MonoBehaviour
+    public sealed partial class MultiplayerMenu : MonoBehaviour
     {
         private RectTransform freePlay, sidebar;
         private readonly List<System.Action> restoreLayout = new List<System.Action>();
@@ -155,6 +155,8 @@ namespace ElectricTrainsLan
         {
             if (!open) return;
             open = false;
+            CloseBrowser();
+            search.Dispose();
             if (startLabel != null) startLabel.text = originalStart;
             for (int i = restoreLayout.Count - 1; i >= 0; i--) restoreLayout[i]();
             restoreLayout.Clear();
@@ -327,19 +329,20 @@ namespace ElectricTrainsLan
             if (!freePlay.gameObject.activeSelf) { Leave(); return; }
             var lan = LanManager.Instance;
             bool idle = !lan.IsConnected;
+            UpdateBrowser(idle);
             nickname.interactable = port.interactable = address.interactable = idle;
             fewer.interactable = idle && maxPlayers > 2;
             more.interactable = idle && maxPlayers < 8;
             if (startLabel != null && startLabel.text != "Создать игру") startLabel.text = "Создать игру";
             access.interactable = eventsButton.interactable = idle;
-            eventsText.text = lan.DisableRandomEvents ? "Случайные события выкл." : "Случайные события вкл.";
+            eventsText.text = lan.Jobs.ModeLabel;
             accessText.text = accessOpen ? "Доступ к поезду открыт" : "Доступ к поезду закрыт";
             capacity.text = maxPlayers.ToString();
             joinText.text = idle ? "Подключиться" : "Отключиться";
             bool recent = lan.StatusTime > openedAt && Time.realtimeSinceStartup - lan.StatusTime < 12f;
             string message = error ?? (!idle || recent ? lan.StatusText : "");
             feedback.color = string.IsNullOrEmpty(message) ? Ink : Gold;
-            feedback.text = string.IsNullOrEmpty(message) ? "Для входа укажите IP хоста" :
+            feedback.text = string.IsNullOrEmpty(message) ? "Выберите сервер или введите IP" :
                 (message.Length > 62 ? message.Substring(0, 61) + "…" : message);
         }
 
@@ -353,9 +356,9 @@ namespace ElectricTrainsLan
             return rect;
         }
 
-        private RectTransform Tile(string name, float x, float y, float w, float h, Color color)
+        private RectTransform Tile(string name, float x, float y, float w, float h, Color color, Transform parent = null)
         {
-            var rect = Box(sidebar, name, x, y, w, h);
+            var rect = Box(parent ?? sidebar, name, x, y, w, h);
             rect.gameObject.AddComponent<Image>().color = color;
             return rect;
         }
@@ -380,9 +383,9 @@ namespace ElectricTrainsLan
         }
 
         private Button ActionButton(string caption, float x, float y, float w, float h, int size,
-            UnityEngine.Events.UnityAction click, bool primary = false)
+            UnityEngine.Events.UnityAction click, bool primary = false, Transform parent = null)
         {
-            var rect = Tile(caption, x, y, w, h, primary ? Gold : ControlGreen);
+            var rect = Tile(caption, x, y, w, h, primary ? Gold : ControlGreen, parent);
             var image = rect.GetComponent<Image>();
             var button = rect.gameObject.AddComponent<Button>();
             button.targetGraphic = image;
@@ -437,6 +440,7 @@ namespace ElectricTrainsLan
             var description = freePlay.Find("Text_Description_FreePlay")?.GetComponent<Text>();
             var heading = freePlay.Find("Text_Name_FreePlay")?.GetComponent<Text>();
             if (description != null && description.font != null) font = description.font;
+            if (LanUI.Instance != null) LanUI.Instance.RosterFont = font;
             sidebar = Box(freePlay, "Panel_Multiplayer", 1424, 0, 440, 1080);
             var title = Label(sidebar, "Мультиплеер", 0, 0, 440, 184, 70, Gold, true, true);
             if (heading != null)
@@ -468,8 +472,7 @@ namespace ElectricTrainsLan
             accessText = access.GetComponentInChildren<Text>();
             eventsButton = ActionButton("Случайные события", 12, 473, 416, 51, 28, () =>
             {
-                lan.DisableRandomEvents = !lan.DisableRandomEvents;
-                Plugin.DisableRandomEvents.Value = lan.DisableRandomEvents;
+                lan.Jobs.CycleMode();
             });
             eventsText = eventsButton.GetComponentInChildren<Text>();
 
@@ -480,9 +483,10 @@ namespace ElectricTrainsLan
                 addresses.Length > 1 ? 249 : 308, 92, 31, Green, true, true);
             if (addresses.Length > 1) ActionButton("›", 378, 627, 50, 52, 40, () => StepIp(1));
 
-            Label(sidebar, "IP хоста", 16, 722, 123, 49, 29, Ink);
-            address = Field("Host", lan.JoinAddress, 143, 722, 285, 64);
-            feedback = Label(sidebar, "", 12, 777, 416, 91, 24, Ink, false, true);
+            Label(sidebar, "IP хоста", 16, 706, 123, 49, 29, Ink);
+            address = Field("Host", lan.JoinAddress, 143, 706, 285, 64);
+            BuildBrowser();
+            feedback = Label(sidebar, "", 12, 812, 416, 62, 24, Ink, false, true);
             var join = ActionButton("Подключиться", 0, 904, 438, 142, 54, Connect, true);
             joinText = join.GetComponentInChildren<Text>();
         }

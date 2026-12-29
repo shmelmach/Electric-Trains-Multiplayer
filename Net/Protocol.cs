@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 12;
+        public const byte Version = 15;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -63,6 +63,10 @@ namespace ElectricTrainsLan.Net
         public const byte MsgSessionEnd = 45;
 
         public const byte MsgRepairState = 46;
+        public const byte MsgDispatch = 47;
+        public const byte MsgDutyRequest = 48;
+        public const byte MsgDutyNotice = 49;
+        public const byte MsgCabFault = 50;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;
@@ -215,9 +219,19 @@ namespace ElectricTrainsLan.Net
             });
         }
 
-        public static byte[] Ping(int sequence)
+        public static byte[] Ping(int sequence, List<LanPlayer> players = null)
         {
-            return Build(MsgPing, w => w.Write(sequence));
+            return Build(MsgPing, w =>
+            {
+                w.Write(sequence);
+                if (players == null) return;
+                w.Write((byte)players.Count);
+                foreach (var player in players)
+                {
+                    w.Write((byte)player.Id);
+                    w.Write(player.PingMs);
+                }
+            });
         }
 
         public static byte[] Pong(int sequence)
@@ -355,6 +369,8 @@ namespace ElectricTrainsLan.Net
             w.Write((byte)UnityEngine.Mathf.Clamp(UnityEngine.Mathf.RoundToInt(snapshot.SnowplowAnim * 255f), 0, 255));
             w.Write(snapshot.DoorAnim);
             w.Write(snapshot.StationSide);
+            if (snapshot.TrainSlot == 0) snapshot.Cab.Write(w);
+            else w.Write(snapshot.DieselPoint);
             int count = snapshot.Wagons != null ? snapshot.Wagons.Length : 0;
             if (count > MaxWagons) count = MaxWagons;
             w.Write(snapshot.TrainName ?? "");
@@ -426,6 +442,8 @@ namespace ElectricTrainsLan.Net
             s.SnowplowAnim = r.ReadByte() / 255f;
             s.DoorAnim = r.ReadSingle();
             s.StationSide = r.ReadSByte();
+            if (s.TrainSlot == 0) s.Cab = new CabReport(r);
+            else s.DieselPoint = r.ReadInt32();
             s.TrainName = r.ReadString();
             int count = r.ReadUInt16();
             if (count > MaxWagons) throw new InvalidDataException("wagon count " + count);

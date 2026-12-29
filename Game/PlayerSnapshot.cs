@@ -16,6 +16,8 @@ namespace ElectricTrainsLan.Game
     /// </summary>
     public class PlayerSnapshot
     {
+        internal CabReport Cab;
+        internal int DieselPoint = -1;
         public uint NetworkId;
         public int PlayerId;
         public byte TrainSlot;

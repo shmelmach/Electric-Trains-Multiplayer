@@ -7,12 +7,12 @@ using UnityEngine;
 
 namespace ElectricTrainsLan
 {
-    [BepInPlugin(Guid, "Electric Trains LAN", "0.10.0")]
+    [BepInPlugin(Guid, "Electric Trains LAN", Version)]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.electrictrains.lan";
         public const string Name = "Electric Trains LAN";
-        public const string Version = "0.10.0";
+        public const string Version = "0.11.0";
 
         internal static Plugin Instance;
 
@@ -23,6 +23,7 @@ namespace ElectricTrainsLan
         internal static ConfigEntry<float> InterpolationDelay;
         internal static ConfigEntry<bool> ShowNameTags;
         internal static ConfigEntry<bool> DisableRandomEvents;
+        internal static ConfigEntry<bool> ManualMissions;
         internal static ConfigEntry<bool> Verbose;
 
         private GameObject lanObject;
@@ -49,10 +50,13 @@ namespace ElectricTrainsLan
                 "Показывать имена игроков над чужими поездами.");
             DisableRandomEvents = Config.Bind("Game", "DisableRandomEvents", true,
                 "Отключить новые случайные аварии, поломки и препятствия в комнате хоста.");
+            ManualMissions = Config.Bind("Game", "ManualMissions", true,
+                "Разрешить игрокам вручную запускать задания через J.");
             Verbose = Config.Bind("Diagnostics", "Verbose", false,
                 "Подробный лог сетевых событий в LogOutput.log.");
 
             LanManager.LogAction = message => Logger.LogInfo(message);
+            ConnectionHistory.Load();
 
             lanObject = new GameObject("ElectricTrainsLan");
             UnityEngine.Object.DontDestroyOnLoad(lanObject);

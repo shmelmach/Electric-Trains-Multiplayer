@@ -11,6 +11,14 @@ namespace ElectricTrainsLan
         private readonly Dictionary<byte, PlayerSnapshot> sentSnapshots = new Dictionary<byte, PlayerSnapshot>();
         private float nextAuditAt, nextRepairAt;
 
+        internal PlayerSnapshot ActiveTrain(int playerId)
+        {
+            if (playerId == LocalPlayerId)
+                return sentSnapshots.TryGetValue(0, out var local) ? local : null;
+            return ghosts.TryGetGhost(playerId, 0, out var ghost) && ghost.TryGetLatest(out var state)
+                ? state : null;
+        }
+
         private void ResetAudits()
         {
             sentSnapshots.Clear();
@@ -100,6 +108,7 @@ namespace ElectricTrainsLan
             if (!joining && now - player.LastRepairAt < 3f) return;
             player.LastRepairAt = now;
             ForceLocalSync();
+            Jobs.Send(player.Id);
             nextFullSwitchAt = nextSwitchSyncAt = nextTimeSyncAt = 0f;
             SyncTargetsHost(controls.CTRL, true);
             SyncRoadEventsHost(true);

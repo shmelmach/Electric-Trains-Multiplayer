@@ -75,6 +75,7 @@ namespace ElectricTrainsLan
         public bool ShowNameTags = true;
         public bool Verbose;
         public bool DisableRandomEvents = true;
+        internal Dispatch Jobs { get; private set; }
         public bool LocalAccessOpen = true;
         public float GhostCollisionGraceUntil;
 
@@ -85,6 +86,8 @@ namespace ElectricTrainsLan
         public float StatusTime { get; private set; }
 
         private NetServer server;
+        private readonly LanDiscovery discovery = new LanDiscovery();
+        private bool rememberOnReady;
         private NetClient client;
         private GhostManager ghosts;
         private AiTrainSync aiSync;
@@ -251,6 +254,7 @@ namespace ElectricTrainsLan
         private void Awake()
         {
             Instance = this;
+            Jobs = new Dispatch(this);
             ghosts = new GhostManager();
             ghosts.InterpolationDelay = InterpolationDelay;
             ghosts.ShowNameTags = ShowNameTags;
@@ -403,6 +407,8 @@ namespace ElectricTrainsLan
 
         public void StopSession(string reason)
         {
+            discovery.Dispose();
+            rememberOnReady = false;
             EndConnectionTracking();
             clientTrainName = null;
             clientTrainColor = 0;
@@ -469,6 +475,7 @@ namespace ElectricTrainsLan
 
         private void ResetLevelTracking()
         {
+            Jobs.Reset();
             worldGeneration++;
             ResetAudits();
             // Compressions already in progress keep their old queue until they finish.
@@ -518,6 +525,7 @@ namespace ElectricTrainsLan
             nextWorldRefresh = nextRoadEventsSyncAt = 0f;
             lastRoadEventsHash = 0;
             clientRoadDamageActive.Clear();
+            clientWires.Clear();
             clientRoadRoughnessActive.Clear();
             clientRoadSnowActive.Clear();
             clientRoadDirtActive.Clear();
@@ -538,6 +546,7 @@ namespace ElectricTrainsLan
 
             readyAt = Time.realtimeSinceStartup;
             nextSnapshotAt = readyAt;
+            Jobs.Begin();
             nextParkedAt = readyAt;
             nextMovingParkedAt = readyAt;
             nextSwitchSyncAt = readyAt + 0.5f;
@@ -664,6 +673,7 @@ namespace ElectricTrainsLan
             }
 
             if (!levelReady || preparingClientTrain != null) return;
+            if (Mode == LanMode.Host) discovery.Answer(this, now);
 
             controls ctrl = controls.CTRL;
             if (!Reconnecting && ctrl != null && !LanPatches.IsGamePaused(ctrl) && Time.timeScale < 0.99f)
@@ -755,6 +765,7 @@ namespace ElectricTrainsLan
             }
 
             AuditSession(now);
+            Jobs.Tick(now);
             ghosts.Update();
             SyncTraffic(now, train);
             if (Mode == LanMode.Client && aiSync != null)
@@ -837,6 +848,7 @@ namespace ElectricTrainsLan
 
         private void OnLevelReady()
         {
+            Jobs.Begin();
             SeedSceneTrainsAndInitialPositions();
             if (Mode == LanMode.Host)
             {
@@ -878,6 +890,11 @@ namespace ElectricTrainsLan
             {
                 client.Send(Protocol.Ready(assignedLoadId));
                 readySent = true;
+                if (rememberOnReady)
+                {
+                    rememberOnReady = false;
+                    ConnectionHistory.Remember(JoinAddress, Port, FindPlayer(0)?.Name);
+                }
             }
             SetStatus("Мир загружен. Вы в игре.");
         }
@@ -2027,6 +2044,7 @@ namespace ElectricTrainsLan
                     ? (ft.wagon_tc[0].reversed_int == -1)
                     : ft.reversed,
                 Switchable = trainSlot >= 1 && IsFreeTrainSwitchable(ft),
+                DieselPoint = ParkedDieselPoint(ft),
                 AccessOpen = (trainSlot <= 15 || IsUserAddedFreeTrain(ft)) ? LocalAccessOpen : true,
                 RepairMode = 0f,
                 RepairType = 0,
@@ -2143,6 +2161,8 @@ namespace ElectricTrainsLan
                 SnowplowAnim = snowplowAnim,
                 DoorAnim = doorAnim,
                 StationSide = (sbyte)Mathf.Clamp(train.station_side_cur, -1, 1),
+                Cab = trainSlot == 0 ? new CabReport(train) : default,
+                DieselPoint = trainSlot > 0 && !train.is_electric ? train.cur : -1,
                 TrainName = trainName,
                 WagonVisualNames = visualNames.ToArray(),
                 WagonDoorAnims = doorAnims.ToArray(),
@@ -2431,6 +2451,14 @@ namespace ElectricTrainsLan
                         ActivatePlayer(sender, false);
                         break;
                     }
+                    case Protocol.MsgDutyRequest:
+                        if (levelReady && sender.Ready && !sender.Away && reader.ReadInt32() == sender.LoadId)
+                            Jobs.Request(sender.Id, reader.ReadByte(), reader.ReadInt32());
+                        break;
+                    case Protocol.MsgCabFault:
+                        if (levelReady && sender.Ready && !sender.Away && reader.ReadInt32() == sender.LoadId)
+                            Jobs.ConfirmFault(sender.Id, reader.ReadInt32(), reader.ReadBoolean());
+                        break;
                     case Protocol.MsgAudit:
                         ReceiveAudit(reader, playerId);
                         break;
@@ -2740,9 +2768,23 @@ namespace ElectricTrainsLan
                         });
                         c.Send(Protocol.TrainAccess(playerId, LocalAccessOpen));
                         if (resumed) FinishReconnect();
-                        else SetStatus("Подключено к " + hostName + ". Загрузка игры...");
+                        else
+                        {
+                            rememberOnReady = true;
+                            SetStatus("Подключено к " + hostName + ". Загрузка игры...");
+                        }
                         break;
                     }
+                    case Protocol.MsgDispatch:
+                        if (IsLevelReady) Jobs.Receive(reader);
+                        break;
+                    case Protocol.MsgDutyNotice:
+                        Jobs.Notify(reader.ReadString());
+                        break;
+                    case Protocol.MsgCabFault:
+                        if (IsLevelReady && reader.ReadInt32() == assignedLoadId)
+                            Jobs.ReceiveFault(reader.ReadInt32(), reader.ReadInt32(), reader.ReadBoolean());
+                        break;
                     case Protocol.MsgSessionEnd:
                         StopSession("Хост закрыл комнату.");
                         return;
@@ -2860,6 +2902,18 @@ namespace ElectricTrainsLan
                     {
                         int sequence = reader.ReadInt32();
                         c.Send(Protocol.Pong(sequence));
+                        // Older protocol-12 hosts send only the sequence number.
+                        if (reader.BaseStream.Position < reader.BaseStream.Length)
+                        {
+                            int count = reader.ReadByte();
+                            if (count > 8 || reader.BaseStream.Length - reader.BaseStream.Position != count * 5) break;
+                            for (int i = 0; i < count; i++)
+                            {
+                                var member = FindPlayer(reader.ReadByte());
+                                int ms = reader.ReadInt32();
+                                if (member != null && !member.IsHost) member.PingMs = ms;
+                            }
+                        }
                         break;
                     }
                     case Protocol.MsgPong:
@@ -3255,6 +3309,7 @@ namespace ElectricTrainsLan
 
             if (Mode == LanMode.Host && server != null)
             {
+                var ping = Protocol.Ping(pingSequence, Players);
                 for (int i = 0; i < Players.Count; i++)
                 {
                     LanPlayer player = Players[i];
@@ -3271,7 +3326,7 @@ namespace ElectricTrainsLan
                     wait.Sequence = pingSequence;
                     wait.SentAt = Time.realtimeSinceStartup;
                     clientPings[player.Id] = wait;
-                    server.Send(player.SocketId, Protocol.Ping(wait.Sequence));
+                    server.Send(player.SocketId, ping);
                 }
             }
             else if (Mode == LanMode.Client && client != null)
@@ -5440,6 +5495,7 @@ namespace ElectricTrainsLan
             List<int> activeTr = new List<int>();
             List<int> activeSd = new List<int>();
             List<int> activeRdg = new List<int>();
+            var wires = Wires;
 
             int hash = 17;
             unchecked
@@ -5456,6 +5512,10 @@ namespace ElectricTrainsLan
                     }
                 }
                 hash = hash * 397 + activeTd.Count;
+                if (wires != null)
+                    for (int i = 0; i < wires.Length; i++)
+                        if (wires[i] != null && wires[i].gameObject.activeSelf)
+                            hash = hash * 31 + 1 + i + wires[i].point * 7;
 
                 if (trPool != null)
                 {
@@ -5546,6 +5606,7 @@ namespace ElectricTrainsLan
                     w.Write(o.GetOpacity());
                 }
 
+                w.Write((sbyte)(rdg != null && rdg.generationIncrement < 0 ? -1 : 1));
                 w.Write((ushort)activeRdg.Count);
                 for (int k = 0; k < activeRdg.Count; k++)
                 {
@@ -5566,6 +5627,7 @@ namespace ElectricTrainsLan
                     w.Write(o.posOnPath.z);
                     w.Write(o.GetOpacity());
                 }
+                WriteWires(w, wires);
             });
 
             BroadcastToReady(msg, -1);
@@ -5693,6 +5755,7 @@ namespace ElectricTrainsLan
                     {
                         o.gameObject.SetActive(true);
                         o.transform.SetPositionAndRotation(pos, rot);
+                        o.ReInit();
                         o.SetOpacity(op);
                         o.SetPos();
                     }
@@ -5711,6 +5774,8 @@ namespace ElectricTrainsLan
             }
 
             clientRoadDirtActive.Clear();
+            int dirtDirection = r.ReadSByte();
+            if (rdg != null) rdg.generationIncrement = dirtDirection < 0 ? -1 : 1;
             int rdgCount = r.ReadUInt16();
             for (int k = 0; k < rdgCount; k++)
             {
@@ -5745,11 +5810,13 @@ namespace ElectricTrainsLan
                     }
                 }
             }
+            ReadWires(r);
         }
 
         private void CheckClientRoadEventsFixed()
         {
             if (Mode != LanMode.Client || client == null) return;
+            CheckWireRepairs();
 
             if (clientRoadDamageActive.Count > 0)
             {
@@ -5925,6 +5992,13 @@ namespace ElectricTrainsLan
             if (Mode != LanMode.Host) return;
             switch (kind)
             {
+                case 4:
+                    if (OverheadWireDamage.OWD != null && OverheadWireDamage.OWD.GetOverheadWireDamageState(idx))
+                    {
+                        OverheadWireDamage.OWD.RemoveOverheadWireDamage(idx, false);
+                        SyncRoadEventsHost(true);
+                    }
+                    break;
                 case 0:
                 {
                     TrackDamage td = TrackDamage.TD;
