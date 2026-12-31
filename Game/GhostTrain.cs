@@ -2022,6 +2022,46 @@ namespace ElectricTrainsLan.Game
             }
         }
 
+        // A tow needs a physical wagon with the right axles. Visual similarity
+        // alone (e.g. the same texture on another locomotive) is insufficient.
+        internal static Rigidbody TowTemplate(string descriptor, Rigidbody preferred)
+        {
+            ParseWagonDescriptor(descriptor, out var body, out var child, out var mesh, out var tex,
+                out var version, out var source, out _);
+            bool Matches(Rigidbody rb) => rb != null && rb.transform.childCount > 0 &&
+                rb.GetComponent<TrainCollisionMain>() != null && CleanWagonName(rb.name) == body &&
+                CleanWagonName(rb.transform.GetChild(0).name) == child &&
+                (mesh.Length == 0 || GetPrimaryMeshName(rb.transform.GetChild(0).gameObject) == mesh);
+            Rigidbody match = Matches(preferred) ? preferred : null;
+            if (match != null && GetPrimaryTextureName(match.transform.GetChild(0).gameObject) == tex &&
+                GetSourceTextureVersion(match) == version) return match;
+            EnsureSceneCache();
+            foreach (var candidate in SceneCache)
+            {
+                if (candidate.RbName != body || candidate.ChildName != child || !Matches(candidate.Rb)) continue;
+                if (candidate.TexName == tex && candidate.TexVersion == version) return candidate.Rb;
+                if (match == null) match = candidate.Rb;
+            }
+            if (match != null) return match;
+            var prefab = LoadTrainPrefabAsset(source, PrefabCache);
+            if (prefab != null)
+                foreach (Transform item in prefab.transform)
+                    if (Matches(item.GetComponent<Rigidbody>())) return item.GetComponent<Rigidbody>();
+            return null;
+        }
+
+        internal static void ApplyTowVisual(Rigidbody template, Rigidbody copy, string descriptor)
+        {
+            ParseWagonDescriptor(descriptor, out var body, out _, out _, out var tex,
+                out var version, out var source, out var color);
+            var visual = copy.transform.GetChild(0).gameObject;
+            CopyMaterialPropertyBlocks(template.transform.GetChild(0).gameObject, visual);
+            copy.GetComponent<TrainCollisionMain>().force_texture_version = version;
+            if (GetPrimaryTextureName(visual) != tex || GetSourceTextureVersion(template) != version ||
+                color.HasValue || !template.gameObject.scene.IsValid())
+                ApplyFallbackTextures(visual, tex, version, body, source, color);
+        }
+
         private static int FindInScene(
             string rbName,
             string childName,
@@ -2041,6 +2081,15 @@ namespace ElectricTrainsLan.Game
                 SceneWagonCandidate cand = SceneCache[i];
                 if (cand.TcObj == null || cand.Child == null) continue;
 
+                // Converted AI trains can have generic wagon names. Prefer the
+                // actual host body over an unrelated car sharing its paint.
+                if (meshName.Length > 0 && cand.MeshName == meshName && cand.RbName == rbName &&
+                    cand.ChildName == childName && cand.TexName == texName && cand.TexVersion == texVersion)
+                {
+                    sourceRb = cand.Rb;
+                    sourceVisual = cand.Child;
+                    return 205;
+                }
                 int score = 0;
                 if (!string.IsNullOrEmpty(meshName) && !IsGenericMeshName(meshName) &&
                     string.Equals(cand.MeshName, meshName, StringComparison.Ordinal))
@@ -2714,7 +2763,7 @@ namespace ElectricTrainsLan.Game
                    lower.StartsWith("cube0") || lower.StartsWith("cylinder0");
         }
 
-        private static string CleanWagonName(string raw)
+        internal static string CleanWagonName(string raw)
         {
             string s = CleanVisualName(raw);
             int lastUnderscore = s.LastIndexOf('_');

@@ -11,10 +11,17 @@ namespace ElectricTrainsLan
     {
         internal sealed partial class Dispatch
         {
-            internal enum Event : byte { None, Door, Delay, Cancelled, Evacuate, Blackout, Cargo, Snow }
+            internal enum Event : byte
+            {
+                None, Door, Delay, Cancelled, Evacuate, Blackout, Cargo, Snow,
+                Fire, Grid, Blizzard, Lost, Mass, Fragile, Night, Last
+            }
             internal static readonly string[] Titles = { "Свободная игра", "Неисправность дверей",
                 "Задержка посадки", "Отмена рейса", "Эвакуация станции", "Энергетический кризис",
-                "Сорванная поставка", "Снежный плен" };
+                "Сорванная поставка", "Снежный плен", "Огненный состав", "Блэкаут", "Снежная блокада",
+                "Потерянные вагоны", "Массовая эвакуация", "Особо ценный груз", "Ночная смена", "Последняя смена" };
+            internal bool Scenario => Current >= Event.Fire;
+            internal const int ScenarioOffset = 22;
             internal const byte Action = 8, Cancel = 9;
             internal const byte Lock = 1, Weak = 2, Hold = 4;
             internal sealed class Brief
@@ -33,6 +40,14 @@ namespace ElectricTrainsLan
             private float nextSync;
             private int revision;
             private bool manual;
+            private readonly BepInEx.Configuration.ConfigEntry<bool> clientStarts;
+            internal bool AllowClientStart { get; private set; }
+            internal void ToggleClientStart()
+            {
+                if (lan.Mode != LanMode.Host) return;
+                clientStarts.Value = AllowClientStart = !AllowClientStart;
+                Send();
+            }
             internal Event Current { get; private set; }
             internal int Remaining { get; private set; }
             internal int Points { get; private set; }
@@ -43,7 +58,7 @@ namespace ElectricTrainsLan
             internal bool Manual => manual;
             internal string ModeLabel => !lan.DisableRandomEvents ? (manual ? "События: авто + J" : "События: только авто") :
                 manual ? "События: только J" : "События: выкл.";
-            internal bool Dark => Current == Event.Blackout && lan.IsLevelReady;
+            internal bool Dark => !Preparing && lan.IsLevelReady && (Current == Event.Blackout || Current == Event.Grid || outage);
             internal Brief Mine => Board.Find(b => b.Owner == lan.LocalPlayerId && !b.Done);
             internal byte Effect(MainTrain train)
             {
@@ -55,6 +70,8 @@ namespace ElectricTrainsLan
             internal Dispatch(LanManager owner)
             {
                 lan = owner;
+                clientStarts = Plugin.Instance.Config.Bind("Game", "AllowClientScenarios", true, "Разрешить игрокам запуск сценариев через J.");
+                AllowClientStart = clientStarts.Value;
                 manual = Plugin.ManualMissions.Value;
                 BindChances();
             }
@@ -74,6 +91,9 @@ namespace ElectricTrainsLan
 
             internal void Reset()
             {
+                AllowClientStart = clientStarts.Value;
+                Preparing = false;
+                ClearScenario();
                 ClearFault();
                 ClearSnow();
                 lighting.Restore();
@@ -121,6 +141,7 @@ namespace ElectricTrainsLan
             internal void Ask(byte code)
             {
                 if (!lan.IsLevelReady || lan.Reconnecting) return;
+                if (code == AcceptTow && !TowStopped) { Notify("Сначала полностью остановите локомотив."); return; }
                 if (lan.Mode == LanMode.Host) Request(0, code, revision);
                 else lan.client?.Send(Protocol.Build(Protocol.MsgDutyRequest, w =>
                 {
@@ -141,9 +162,15 @@ namespace ElectricTrainsLan
                     End("Задание отменено хостом", 0);
                     return;
                 }
-                if (code == Action && Current != Event.None)
+                if (code == AcceptTow || code == SkipTow)
                 {
-                    Activate(player);
+                    ChooseFireTow(player, code, now);
+                    return;
+                }
+                if (code == Action && Current != Event.None && !Preparing)
+                {
+                    if (Scenario) ScenarioAction(player);
+                    else Activate(player);
                     return;
                 }
                 if (!manual) { Message("Включён только автоматический запуск.", player); return; }
@@ -153,22 +180,32 @@ namespace ElectricTrainsLan
                     TriggerIncident((Incident)code, player);
                     return;
                 }
-                if (code == 0 || code > (byte)Event.Snow) return;
+                if (code >= 30 && code <= 37)
+                {
+                    if (player != 0 && !AllowClientStart) { Message("Сценарии запускает только хост.", player); return; }
+                    code -= ScenarioOffset;
+                }
+                else if (code == 0 || code > (byte)Event.Snow) return;
                 var kind = (Event)code;
                 string reason = Start(kind, player, false, now);
-                if (reason != null) Message(reason, player);
+                if (reason != null && !Prepare(kind, player, reason)) Message(reason, player);
             }
 
 
             internal void Send(int to = -1)
             {
                 if (lan.Mode != LanMode.Host) return;
-                UpdateBoard();
+                if (Preparing) PreparationBoard();
+                else if (Scenario) ScenarioBoard();
+                else UpdateBoard();
+                if (Current == Event.Lost && !Preparing) UpdateSearchCars();
                 var packet = Protocol.Build(Protocol.MsgDispatch, w =>
                 {
                     w.Write(revision); w.Write((byte)Current);
                     w.Write(lan.DisableRandomEvents); w.Write(manual);
+                    w.Write(AllowClientStart); w.Write(Preparing);
                     w.Write(DieselPoint);
+                    WriteScenario(w);
                     w.Write(Remaining); w.Write(Points); w.Write((byte)Board.Count);
                     foreach (var b in Board)
                     {
@@ -182,6 +219,8 @@ namespace ElectricTrainsLan
                             w.Write(b.TrackEnd);
                         }
                     }
+                    WriteSearchCars(w);
+                    WriteTow(w);
                 });
                 if (to < 0) lan.BroadcastToReady(packet, -1);
                 else lan.SendToPlayer(to, packet);
@@ -192,15 +231,25 @@ namespace ElectricTrainsLan
                 int stamp = r.ReadInt32();
                 var kind = (Event)r.ReadByte();
                 bool disable = r.ReadBoolean(), byHand = r.ReadBoolean();
+                AllowClientStart = r.ReadBoolean(); Preparing = r.ReadBoolean();
                 int diesel = r.ReadInt32();
+                ReadScenario(r);
                 int left = r.ReadInt32(), points = r.ReadInt32();
                 int count = r.ReadByte();
-                if (kind > Event.Snow || count > 8) throw new InvalidDataException("Mission");
+                if (kind > Event.Last || count > 8) throw new InvalidDataException("Mission");
                 var items = new List<Brief>();
                 for (int i = 0; i < count; i++)
                 {
-                    var item = new Brief { Owner = r.ReadInt32(), Key = r.ReadInt32(), Role = r.ReadString(),
-                        Text = r.ReadString(), Effect = r.ReadByte(), Done = r.ReadBoolean(), Actionable = r.ReadBoolean() };
+                    var item = new Brief
+                    {
+                        Owner = r.ReadInt32(),
+                        Key = r.ReadInt32(),
+                        Role = r.ReadString(),
+                        Text = r.ReadString(),
+                        Effect = r.ReadByte(),
+                        Done = r.ReadBoolean(),
+                        Actionable = r.ReadBoolean()
+                    };
                     if (item.Owner < -1 || item.Owner > 7 || item.Text.Length > 300 || item.Role.Length > 64)
                         throw new InvalidDataException("Duty");
                     item.Marker = r.ReadString();
@@ -212,6 +261,8 @@ namespace ElectricTrainsLan
                     }
                     items.Add(item);
                 }
+                ReadSearchCars(r, stamp, kind);
+                ReadTow(r, stamp, kind);
                 Board.Clear();
                 Board.AddRange(items);
                 revision = stamp;

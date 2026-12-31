@@ -79,6 +79,8 @@ namespace ElectricTrainsLan.Game
             AccessTools.Field(typeof(controls), "minimapMap");
         private static readonly FieldInfo CtrlMinimapMainTrainField =
             AccessTools.Field(typeof(controls), "minimapMainTrain");
+        internal static GameObject LocalMapMarker(controls ctrl) =>
+            CtrlMinimapMainTrainField?.GetValue(ctrl) as GameObject;
         private static readonly FieldInfo CtrlTargetsField =
             AccessTools.Field(typeof(controls), "targets");
         private static readonly FieldInfo CtrlCurrentTargetField =
@@ -431,8 +433,7 @@ namespace ElectricTrainsLan.Game
                 {
                     RefreshAddTrainFreeDistance(ctrl);
                 }
-                bool hasNext = inner.MoveNext();
-                if (!hasNext) break;
+                if (!inner.MoveNext()) break;
 
                 GameObject preview = (ctrl != null && CtrlAddedTrainGoField != null)
                     ? (CtrlAddedTrainGoField.GetValue(ctrl) as GameObject)
@@ -487,6 +488,26 @@ namespace ElectricTrainsLan.Game
         private static void AddTrainPanelPostfix(controls __instance)
         {
             KeepUnpausedIfConnected(__instance, __instance != null && __instance.AddTrainPanelActiveSelf());
+        }
+
+        private static controls unlockedRoom;
+        private static float savedProgress;
+
+        // The game checks the campaign gate independently for spawning, switching
+        // and using maintenance equipment. Keep the override on this scene only.
+        [HarmonyPostfix, HarmonyPatch(typeof(controls), "LoadUserPrefs")]
+        private static void EnableRoomTrains(controls __instance)
+        {
+            if (LanManager.Instance?.IsConnected != true) return;
+            unlockedRoom = __instance;
+            savedProgress = __instance.mission_complete_value;
+            __instance.mission_complete_value = Mathf.Max(32, savedProgress);
+        }
+
+        internal static void RestoreRoomTrains()
+        {
+            if (unlockedRoom != null) unlockedRoom.mission_complete_value = savedProgress;
+            unlockedRoom = null;
         }
 
         [HarmonyPostfix]
@@ -809,23 +830,25 @@ namespace ElectricTrainsLan.Game
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(MainTrain), "connect")]
-        private static void BeforeCoupling(MainTrain __instance, out Vector3[] __state)
+        private static bool BeforeCoupling(MainTrain __instance, out Vector3[] __state)
         {
             __state = null;
             if (LanManager.Instance == null || !LanManager.Instance.IsConnected ||
-                __instance.collision_gameobject == null || controls.CTRL == null || controls.CTRL.train != __instance) return;
+                __instance.collision_gameobject == null || controls.CTRL == null || controls.CTRL.train != __instance) return true;
             var tc = __instance.collision_gameobject.GetComponent<TrainCollisionMain>();
             FreeTrain ft = tc != null ? tc.ftcur : null;
             if (ft == null || ft.wagon == null || ft.Real_wagon_count <= 0 ||
-                ft.Real_wagon_count > ft.wagon.Length) return;
+                ft.Real_wagon_count > ft.wagon.Length) return true;
+            if (LanManager.Instance.Jobs?.CanCollect(ft) == false) return false;
             var positions = new Vector3[ft.Real_wagon_count];
             for (int i = 0; i < positions.Length; i++)
             {
-                if (ft.wagon[i] == null) return;
+                if (ft.wagon[i] == null) return true;
                 Transform body = ft.wagon[i].transform;
                 positions[i] = body.childCount > 0 ? body.GetChild(0).position : body.position;
             }
             __state = positions;
+            return true;
         }
 
         [HarmonyPostfix]
@@ -1179,7 +1202,8 @@ namespace ElectricTrainsLan.Game
 
             if (manager.Mode == LanManager.LanMode.Host && __instance != null && __instance.enabled && !__instance.train_hidden)
             {
-                if (manager.Jobs.Dark && __instance.is_electric && !__instance.train_collided)
+                if (manager.Jobs.BrakeForFire(__instance)) return false;
+                if (manager.Jobs.NoPower(__instance.pos) && __instance.is_electric && !__instance.train_collided)
                 {
                     __instance.speed = Mathf.MoveTowards(__instance.speed, 0, 1.5f * Time.fixedDeltaTime);
                     if (__instance.speed <= .001f) { __instance.calc_speed = 0; return false; }

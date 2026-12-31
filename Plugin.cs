@@ -12,7 +12,7 @@ namespace ElectricTrainsLan
     {
         public const string Guid = "com.electrictrains.lan";
         public const string Name = "Electric Trains LAN";
-        public const string Version = "0.11.0";
+        public const string Version = "0.12.0";
 
         internal static Plugin Instance;
 
@@ -24,6 +24,7 @@ namespace ElectricTrainsLan
         internal static ConfigEntry<bool> ShowNameTags;
         internal static ConfigEntry<bool> DisableRandomEvents;
         internal static ConfigEntry<bool> ManualMissions;
+        internal static ConfigEntry<int> ShiftRecord;
         internal static ConfigEntry<bool> Verbose;
 
         private GameObject lanObject;
@@ -32,6 +33,7 @@ namespace ElectricTrainsLan
         private void Awake()
         {
             Instance = this;
+            ShiftRecord = Config.Bind("Game","ShiftRecord",0,"Рекорд Последней смены в секундах.");
 
             Port = Config.Bind("Network", "Port", 27055,
                 "TCP порт для LAN-сессии.");

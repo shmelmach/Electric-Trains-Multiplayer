@@ -113,7 +113,8 @@ namespace ElectricTrainsLan
 
         internal void SendCoupling(Vector3[] positions)
         {
-            nextParkedAt = 0f;
+            Jobs?.SearchPickedUp();
+            ForceLocalSync();
             if (Mode == LanMode.Host) BroadcastToReady(CouplingPacket(positions), -1);
             else client?.Send(CouplingPacket(positions));
         }
@@ -126,6 +127,8 @@ namespace ElectricTrainsLan
             var snapshot = new PlayerSnapshot { Wagons = new WagonTransform[count] };
             for (int i = 0; i < count; i++)
                 snapshot.Wagons[i].Position = positions[i] = ReadVector3(reader);
+            // Mission wagons are retired by the host's confirmed assignment
+            // update, never by a position-only packet from another train.
             TryHideUntouchedSceneDuplicate(snapshot);
             if (Mode == LanMode.Host) BroadcastToReady(CouplingPacket(positions), sender);
         }

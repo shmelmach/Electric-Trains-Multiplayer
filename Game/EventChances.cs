@@ -46,7 +46,7 @@ namespace ElectricTrainsLan
                     case Event.Blackout: return 5;
                     case Event.Cargo: return 3;
                     case Event.Snow: return 5;
-                    default: return -1;
+                    default: return code < (int)Incident.Track ? random.Next(10, 51) / 10f : -1;
                 }
             }
 
@@ -54,6 +54,7 @@ namespace ElectricTrainsLan
 
             internal string ChanceLabel(int code)
             {
+                if (code >= (int)Event.Fire && code <= (int)Event.Last && chances[code].Value < 0) return "1–5% *";
                 float chance = Chance(code);
                 if (chance < 0) return "Игра";
                 string label = chance.ToString("0.#").Replace('.', ',') + "%";
@@ -63,7 +64,8 @@ namespace ElectricTrainsLan
             internal void ChangeChance(int code, int tenths)
             {
                 if (lan.Mode != LanMode.Host || code < 1 || code >= chances.Length || chances[code] == null) return;
-                float initial = Mathf.Max(0, Chance(code));
+                float initial = code >= (int)Event.Fire && code <= (int)Event.Last && chances[code].Value < 0 ?
+                    3 : Mathf.Max(0, Chance(code));
                 chances[code].Value = tenths == 0 ? -1f : Mathf.Clamp(Mathf.RoundToInt(initial * 10) + tenths, 0, 1000) / 10f;
             }
 

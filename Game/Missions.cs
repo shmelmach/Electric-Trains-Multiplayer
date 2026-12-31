@@ -50,7 +50,9 @@ namespace ElectricTrainsLan
                 float elapsed = Mathf.Clamp(now - lastTick, 0, .5f);
                 lastTick = now;
                 people = ActiveCount();
-                if (Current != Event.None) Advance(now, elapsed);
+                if (Preparing) CheckPreparation(now);
+                else if (Scenario) AdvanceScenario(now, elapsed);
+                else if (Current != Event.None) Advance(now, elapsed);
                 // One roll per opening, never one per snapshot or render frame.
                 foreach (var p in lan.Players)
                 {
@@ -72,16 +74,17 @@ namespace ElectricTrainsLan
                     {
                         // Independent draws. Shuffle successful requests to avoid a fixed priority.
                         var candidates = new List<Event>();
-                        for (int i = (int)Event.Cancelled; i <= (int)Event.Snow; i++)
+                        for (int i = (int)Event.Cancelled; i <= (int)Event.Last; i++)
                             if (Roll(Chance(i))) candidates.Add((Event)i);
                         while (candidates.Count != 0 && Current == Event.None)
                         {
                             int i = random.Next(candidates.Count);
-                            Start(candidates[i], -1, true, now);
+                            var reason = Start(candidates[i], -1, true, now);
+                            if (reason != null && (candidates[i] == Event.Blackout || candidates[i] == Event.Blizzard && Snowdrifts.SD == null)) Prepare(candidates[i], -1, reason);
                             candidates.RemoveAt(i);
                         }
                     }
-                    if (!lan.DisableRandomEvents && people > 0) RollGameEvents();
+                    if (!lan.DisableRandomEvents && people > 0 && !Scenario) RollGameEvents();
                 }
                 if (now >= nextSync)
                 {
@@ -111,8 +114,15 @@ namespace ElectricTrainsLan
 
             private Duty Give(Role role, int id, Stop from, Stop to = null, int seconds = 0)
             {
-                var d = new Duty { Role = role, Owner = id, Key = Train(id).Cab.Key,
-                    From = from, To = to, Seconds = seconds };
+                var d = new Duty
+                {
+                    Role = role,
+                    Owner = id,
+                    Key = Train(id).Cab.Key,
+                    From = from,
+                    To = to,
+                    Seconds = seconds
+                };
                 duties.Add(d);
                 return d;
             }
@@ -172,7 +182,7 @@ namespace ElectricTrainsLan
                         limit = kind == Event.Cancelled ? 1200 : 900;
                         break;
                     case Event.Blackout:
-                        if (!PlanRepair(ids)) return "На карте нет доступного дизельного поезда с выездом на электрифицированный путь.";
+                        if (!PlanRepair(ids)) return "Нужна АДМ-1.3 с выездом на электрифицированный путь.";
                         foreach (int id in ids)
                         {
                             var cab = Train(id).Cab;
@@ -213,14 +223,19 @@ namespace ElectricTrainsLan
                         if (clearingSnow) return "Сначала расчистите текущие заносы.";
                         if (!PlanSnow(ids)) return "Нужны снегоочиститель, отдельный пассажирский поезд и общий путь к платформе.";
                         break;
-                    default: return "Неизвестное задание.";
+                    default:
+                        string error = PlanScenario(kind, ids, now, out limit);
+                        if (error != null) { ClearSnow(); ClearScenario(); return error; }
+                        break;
                 }
 
+                Preparing = false;
                 Current = kind;
                 startedAt = lastTick = now;
                 deadline = limit == 0 ? 0 : now + limit;
                 Remaining = limit;
                 revision++;
+                if (kind == Event.Blizzard) BeginTow(now);
                 if (kind == Event.Blackout) AddFault(duties[0].From, true);
                 Send();
                 Message(Titles[(int)kind] + "  •  J — обязанности");
@@ -276,6 +291,9 @@ namespace ElectricTrainsLan
             {
                 Points += reward;
                 string result = Titles[(int)Current] + "  •  " + text;
+                if (Current == Event.Last && !Preparing) result += RecordShift();
+                Preparing = false;
+                ClearScenario();
                 if (reward > 0) result += "  +" + reward;
                 Current = Event.None;
                 DieselPoint = -1;

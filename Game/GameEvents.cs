@@ -1,4 +1,5 @@
 using System;
+using ElectricTrainsLan.Game;
 using ElectricTrainsLan.Net;
 using UnityEngine;
 
@@ -16,7 +17,7 @@ namespace ElectricTrainsLan
             private bool clearingSnow, clearingDirt;
 
             internal bool InUse(Incident kind) =>
-                (kind == Incident.Snow && (Current == Event.Snow || clearingSnow)) ||
+                (kind == Incident.Snow && (Current == Event.Snow || Current == Event.Blizzard || clearingSnow)) ||
                 (kind == Incident.Dirt && clearingDirt);
 
             private void TriggerIncident(Incident kind, int requester)
@@ -130,7 +131,7 @@ namespace ElectricTrainsLan
                 return false;
             }
 
-            private string DamageAi(bool derail)
+            private string DamageAi(bool derail, MissionRoutes.Journey approach = null)
             {
                 if (derail && !controls.CTRL.crane_mode) return "Для схода поезда нужен режим с краном.";
                 DummyTrain selected = null;
@@ -141,11 +142,14 @@ namespace ElectricTrainsLan
                         dt.near_main_status || dt.station || dt.speed < 20f || dt.Real_wagon_count <= 1 ||
                         dt.service_train || dt.wagon_tc[0] == null || dt.wagon[0] == null ||
                         NearPlayer(dt.wagon_pos[0], 1000f)) continue;
+                    if (approach!=null && (dt.cur<0 || dt.cur>=approach.Distance.Length ||
+                        float.IsInfinity(approach.Distance[dt.cur]))) continue;
                     if (random.Next(++count) == 0) selected = dt;
                 }
                 if (selected == null) return "Нужен движущийся поезд ИИ вдали от станций и игроков.";
                 if (derail)
                 {
+                    if (Current == Event.Last) wreck = selected;
                     selected.wagon_tc[0].ForceCollideDummy();
                     selected.wagon[0].velocity = (selected.wagon_pos_2[0] - selected.wagon_pos[0]).normalized * 3f;
                 }

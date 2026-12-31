@@ -19,9 +19,10 @@ namespace ElectricTrainsLan
                 if (!routes.Reaches(c, d.From) || (d.To != null && !routes.Reaches(c, d.To))) return false;
                 switch (d.Role)
                 {
-                    case Role.Repair:
+                    case Role.Repair: return c.Power == 0 && c.Wire;
                     case Role.Support: return c.Power == 0;
-                    case Role.Freight: return (c.Freight && c.Goods >= d.Load) ||
+                    case Role.Freight:
+                        return (c.Freight && c.Goods >= d.Load) ||
                         (d.Collect && c.Loco && !c.Passenger && !c.Plow);
                     case Role.Plow: return c.Plow;
                     default: return c.Passenger;
@@ -56,7 +57,7 @@ namespace ElectricTrainsLan
             {
                 if (train == null || Mathf.Abs(train.Speed) >= .15f) return false;
                 if (stop == null || !stop.Repair) return stop == null || stop.Contains(train.Cab);
-                return train.Cab.Power == 0 && routes.Reaches(train.Cab, stop) && DistanceToRepair(train, stop) <= RepairRadius;
+                return train.Cab.Wire && train.Cab.Power == 0 && routes.Reaches(train.Cab, stop) && DistanceToRepair(train, stop) <= RepairRadius;
             }
 
             private void Activate(int id)
@@ -67,7 +68,7 @@ namespace ElectricTrainsLan
                     (duty.Role != Role.Door && duty.Role != Role.Repair)) return;
                 if (!Stopped(t, duty.From) || (duty.Role == Role.Door && !t.Doors))
                 {
-                    Message(duty.Role == Role.Repair ? "Остановите дизельный поезд в радиусе 35 м от места ремонта." :
+                    Message(duty.Role == Role.Repair ? "Остановите ремонтную автомотрису в радиусе 35 м от места ремонта." :
                         "Остановитесь на указанном пути и откройте двери.", id);
                     return;
                 }
@@ -175,8 +176,14 @@ namespace ElectricTrainsLan
                 Board.Clear();
                 foreach (var d in duties)
                 {
-                    var b = new Brief { Owner = d.Owner, Key = d.Key, Role = Roles[(int)d.Role],
-                        Done = d.Done, Text = "Выполнено" };
+                    var b = new Brief
+                    {
+                        Owner = d.Owner,
+                        Key = d.Key,
+                        Role = Roles[(int)d.Role],
+                        Done = d.Done,
+                        Text = "Выполнено"
+                    };
                     Board.Add(b);
                     if (d.Done) continue;
                     Stop destination = d.From;
@@ -207,9 +214,9 @@ namespace ElectricTrainsLan
                         case Role.Repair:
                             b.Actionable = !d.Started && DieselPoint < 0;
                             var crew = Train(d.Owner);
-                            b.Text = DieselPoint >= 0 ? "Пересядьте в дизельный поезд, отмеченный на карте" :
+                            b.Text = DieselPoint >= 0 ? "Пересядьте в отмеченную АДМ-1.3" :
                                 d.Started ? "Восстановление сети" + wait :
-                                crew == null ? "Нужен дизельный поезд у места ремонта" :
+                                crew == null || !crew.Cab.Wire ? "Нужна АДМ-1.3 для ремонта контактной сети" :
                                 "До обрыва " + Mathf.RoundToInt(DistanceToRepair(crew, d.From)) + " м • остановка в радиусе 35 м";
                             if (d.Started) b.Effect = Hold;
                             break;

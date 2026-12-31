@@ -46,7 +46,7 @@ namespace ElectricTrainsLan
             {
                 if (reader.ReadByte() != Protocol.Version)
                 {
-                    RejectSocket(s, socket, "Версия мода не совпадает с хостом");
+                    RejectSocket(s, socket, "Сетевые протоколы не совпадают. Установите одну сборку LAN-мода у всех игроков.");
                     return;
                 }
                 name = Protocol.SafeName(reader.ReadString());

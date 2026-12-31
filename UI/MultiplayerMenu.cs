@@ -59,7 +59,7 @@ namespace ElectricTrainsLan
         private Text capacity, feedback, joinText;
         private Font font;
         private int maxPlayers;
-        private bool open;
+        private bool open, opening;
         private string error;
         private float openedAt;
         private static readonly Color Ink = new Color32(248, 255, 242, 255);
@@ -134,9 +134,33 @@ namespace ElectricTrainsLan
 
         private void Open()
         {
-            if (open || LanManager.Instance == null) return;
+            if (open || opening || LanManager.Instance == null) return;
+            opening = true;
             freeButton.onClick.Invoke();
-            if (!freePlay.gameObject.activeInHierarchy) return;
+            StartCoroutine(FinishOpening());
+        }
+
+        private System.Collections.IEnumerator FinishOpening()
+        {
+            // The native panel may activate asynchronously. Let Start initialize
+            // the train selection and labels before applying the LAN layout.
+            float timeout = Time.realtimeSinceStartup + 4f;
+            do { yield return null; }
+            while (opening && !freePlay.gameObject.activeInHierarchy && Time.realtimeSinceStartup < timeout);
+            if (!opening) yield break;
+            opening = false;
+            if (!freePlay.gameObject.activeInHierarchy || LanManager.Instance == null) yield break;
+            var menu = freePlay.GetComponent<FreePlay_Menu>();
+            if (menu?.trains?.train != null)
+            {
+                foreach (var model in menu.trains.train)
+                {
+                    int original = model.missioncomplete;
+                    restoreLayout.Add(() => model.missioncomplete = original);
+                    model.missioncomplete = 0;
+                }
+                menu.check_lock();
+            }
             startLabel = startButton.GetComponentInChildren<Text>(true);
             if (startLabel != null)
             {
@@ -153,6 +177,7 @@ namespace ElectricTrainsLan
 
         internal void Leave()
         {
+            opening = false;
             if (!open) return;
             open = false;
             CloseBrowser();
@@ -160,6 +185,7 @@ namespace ElectricTrainsLan
             if (startLabel != null) startLabel.text = originalStart;
             for (int i = restoreLayout.Count - 1; i >= 0; i--) restoreLayout[i]();
             restoreLayout.Clear();
+            freePlay.GetComponent<FreePlay_Menu>()?.check_lock();
             sidebar.gameObject.SetActive(false);
             if (LanManager.Instance != null && LanManager.Instance.IsConnected)
                 LanManager.Instance.StopSession("Сессия закрыта");

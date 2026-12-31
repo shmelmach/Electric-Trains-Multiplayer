@@ -73,13 +73,13 @@ namespace ElectricTrainsLan
                     if (local) Fill(0, y, wide, row, green);
                     else if (i % 2 == 1) Fill(0, y, wide, row, new Color32(0, 53, 24, 255));
                     Fill(0, y + 6, 6, row - 12, color);
-                    Cell(24, y + 3, 266, 34, p.Name, color, 23, true);
+                    Cell(24, y + 3, 266, 34, (lan.Radio.Speaking(p.Id) ? "K • " : "") + p.Name, color, 23, true);
                     string role = p.IsHost ? "Хост" : "Игрок";
                     if (local) role += "  •  Вы";
                     Cell(24, y + 35, 266, 26, role, pale, 16, true);
                     Cell(305, y, 215, row, string.IsNullOrEmpty(train?.TrainName) ? "—" : train.TrainName, Color.white, 21);
                     Cell(525, y, 130, row, train == null || p.Away ? "—" :
-                        Mathf.RoundToInt(Mathf.Abs(train.Speed) * 3.6f).ToString(), Color.white, 23);
+                        ((int)(Mathf.Abs(train.Speed) * 1.8f)).ToString(), Color.white, 23);
                     string access = p.Away ? "Нет связи" : !p.Ready ? "Загрузка…" : late ? "Задержка" :
                         p.AccessOpen ? "Открыт" : "Закрыт";
                     Cell(655, y, 205, row, access, p.Away || late ? warning : pale, 20);

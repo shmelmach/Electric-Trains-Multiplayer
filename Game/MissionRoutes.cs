@@ -9,11 +9,16 @@ namespace ElectricTrainsLan.Game
     {
         internal readonly int Key, Point, Station, Path, Length, Goods;
         internal readonly byte Power;
-        internal readonly bool Passenger, Plow, Wire, Tow, Loco, Broken;
+        internal readonly bool Passenger, Plow, Wire, Tow, Loco, Broken, CanDetach, CanCouple;
         internal bool Freight => !Passenger && !Plow && Goods > 0;
 
-        internal CabReport(MainTrain t)
+        internal readonly byte SearchMask;
+        internal readonly int SearchRevision;
+
+        internal CabReport(MainTrain t, byte searchMask, int searchRevision)
         {
+            SearchMask = searchMask;
+            SearchRevision = searchRevision;
             Key = t.GetInstanceID();
             Point = t.cur;
             Station = t.station_number_cur;
@@ -22,6 +27,8 @@ namespace ElectricTrainsLan.Game
             Power = t.is_electric ? t.electricity_type : (byte)0;
             Passenger = t.allow_door_open;
             Loco = t.is_locomotive;
+            CanDetach = t.connect_status;
+            CanCouple = t.allow_connection;
             Broken = t.need_to_station || t.contains_broken_wheels_wagon;
             Plow = t.contains_snowplow_wagon;
             Wire = t.overheadwirerepair_train;
@@ -45,24 +52,31 @@ namespace ElectricTrainsLan.Game
 
         internal void Write(BinaryWriter w)
         {
+            w.Write(SearchMask);
+            if (SearchMask != 0) w.Write(SearchRevision);
             w.Write(Key); w.Write(Point); w.Write(Station); w.Write(Path);
             w.Write((ushort)Length); w.Write((ushort)Goods); w.Write(Power);
             w.Write((byte)((Passenger ? 1 : 0) | (Plow ? 2 : 0) | (Wire ? 4 : 0) | (Tow ? 8 : 0) |
-                (Loco ? 16 : 0) | (Broken ? 32 : 0)));
+                (Loco ? 16 : 0) | (Broken ? 32 : 0) | (CanDetach ? 64 : 0) | (CanCouple ? 128 : 0)));
         }
 
         internal CabReport(BinaryReader r)
         {
+            SearchMask = r.ReadByte();
+            if (SearchMask > 7) throw new InvalidDataException("Search mask");
+            SearchRevision = SearchMask != 0 ? r.ReadInt32() : -1;
             Key = r.ReadInt32(); Point = r.ReadInt32(); Station = r.ReadInt32(); Path = r.ReadInt32();
             Length = r.ReadUInt16(); Goods = r.ReadUInt16(); Power = r.ReadByte();
             int flags = r.ReadByte();
             Passenger = (flags & 1) != 0; Plow = (flags & 2) != 0; Wire = (flags & 4) != 0; Tow = (flags & 8) != 0;
             Loco = (flags & 16) != 0;
             Broken = (flags & 32) != 0;
+            CanDetach = (flags & 64) != 0;
+            CanCouple = (flags & 128) != 0;
         }
     }
 
-    internal sealed class MissionRoutes
+    internal sealed partial class MissionRoutes
     {
         internal sealed class Stop
         {
@@ -110,6 +124,10 @@ namespace ElectricTrainsLan.Game
         }
 
         internal Stop ParkedAt(FreeTrain train) => stops.Find(s => train.cur >= s.Low && train.cur <= s.High);
+
+        internal bool HasTowDestination(int point, float length) =>
+            stops.Exists(s => s.Length >= length + 20 && DieselRoute(point, Mid(s)) &&
+                (s.Target - pa.points[point]).sqrMagnitude > 250000 && Vacant(s));
 
         // Trains may reverse and move switches. Cache connected track components
         // separately for each traction system, independent of today's switch settings.

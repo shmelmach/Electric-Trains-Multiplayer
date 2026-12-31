@@ -55,7 +55,7 @@ namespace ElectricTrainsLan.Game
         {
             var jobs = LanManager.Instance?.Jobs;
             if (jobs == null || jobs.Current == Dispatch.Event.None) return;
-            if (jobs.Dark)
+            if (jobs.NoPower(__instance.pos))
             {
                 __instance.power_mult = 0;
                 // Inactive engines coupled to a diesel must not brake the rescue locomotive.
@@ -84,7 +84,7 @@ namespace ElectricTrainsLan.Game
         [HarmonyPrefix, HarmonyPatch(typeof(DummyTrain), "Force_Calculate_Electric")]
         private static bool AiTraction(DummyTrain __instance)
         {
-            if (LanManager.Instance?.Jobs.Dark != true) return true;
+            if (LanManager.Instance?.Jobs.NoPower(__instance.pos) != true) return true;
             __instance.power_mult = 0;
             __instance.Force_Calculate_No_Engines();
             return false;
@@ -107,13 +107,18 @@ namespace ElectricTrainsLan.Game
         private float oldOpacity;
         private bool dark;
 
-        internal void Apply(controls ctrl, bool blackout, bool storm)
+        internal void Apply(controls ctrl, bool blackout, bool storm, Dispatch jobs)
         {
             if (ctrl == null || (!blackout && !storm)) { Restore(); return; }
             if (dark && !blackout) Restore();
             if (storm && weather == null)
             {
                 weather = ctrl.GetComponent<Sediment>();
+                if (weather == null && jobs.Current == Dispatch.Event.Blizzard)
+                {
+                    weather = ctrl.gameObject.AddComponent<Sediment>();
+                    weather.isWinter = true;
+                }
                 if (weather != null)
                 {
                     wasEnabled = weather.sedimentEnabled;
@@ -122,7 +127,7 @@ namespace ElectricTrainsLan.Game
             }
             if (storm && weather != null)
             {
-                weather.opacityMult = 1;
+                weather.opacityMult = jobs.Current == Dispatch.Event.Blizzard ? 3f : 1f;
                 if (!weather.sedimentEnabled) weather.enableSediment();
             }
             if (!blackout) return;
@@ -136,7 +141,7 @@ namespace ElectricTrainsLan.Game
                         lamps.Add(light, light.intensity);
             }
             foreach (var pair in lamps)
-                if (pair.Key != null && pair.Key.intensity != 0) pair.Key.intensity = 0;
+                if (pair.Key != null) pair.Key.intensity = jobs.NightFlicker || jobs.NoPower(pair.Key.transform.position) ? 0 : pair.Value;
             if (ctrl.MaterialChangedByTimeofDay == null) return;
             foreach (var entry in ctrl.MaterialChangedByTimeofDay)
             {
@@ -195,8 +200,11 @@ namespace ElectricTrainsLan
 
         private void LateUpdate()
         {
-            Jobs.lighting.Apply(controls.CTRL, Jobs.Dark, IsLevelReady &&
-                (Jobs.Current == Dispatch.Event.Snow || Jobs.Current == Dispatch.Event.Blackout));
+            if (IsLevelReady) Jobs.PrepareSnow();
+            Jobs.lighting.Apply(controls.CTRL, Jobs.Dark || Jobs.NightFlicker, IsLevelReady && !Jobs.Preparing &&
+                (Jobs.Current == Dispatch.Event.Snow || Jobs.Current == Dispatch.Event.Blizzard ||
+                 Jobs.Current == Dispatch.Event.Blackout), Jobs);
+            Jobs.SceneEffects();
         }
     }
 }

@@ -7,7 +7,16 @@ namespace ElectricTrainsLan
     public partial class LanUI
     {
         private bool missionMenu;
-        private bool gameEventsTab, editChances;
+        private bool gameEventsTab, scenarioTab, editChances;
+        private static readonly string[] ScenarioHints = {
+            "2–4 • Пожар на поезде ИИ, РОМ-3М и буксировка",
+            "2–8 • Диспетчер и тепловозы у подстанций",
+            "2–6 • Снегоочиститель и буксировка",
+            "2–4 • Поиск групп вагонов и сборка поезда",
+            "2–8 • Несколько станций и рейсов",
+            "2–4 • Груз и проверка пути поездом сопровождения",
+            "2–8 • Туман, без меток и аварий",
+            "2–8 • Удерживайте стабильность как можно дольше" };
         private int missionClick = -1;
         private GUIStyle jobFont;
         private static readonly Color Yellow = new Color32(255, 239, 51, 255);
@@ -20,7 +29,7 @@ namespace ElectricTrainsLan
             "Посадка дольше обычного на 30–60 секунд",
             "Резервный поезд между двумя станциями",
             "Вывоз пассажиров с общей станции",
-            "На карте нужен доступный дизельный поезд",
+            "Нужна автомотриса для ремонта контактной сети",
             "Грузовые вагоны • смена получателя",
             "Зима, осадки, снегоочиститель и второй игрок"
         };
@@ -44,8 +53,13 @@ namespace ElectricTrainsLan
             missionClick = -1;
             if (code == -1) return;
             if (code == 0) CloseOverlay();
+            else if (code == 15) lan.Jobs.ToggleClientStart();
             else if (code == 10) lan.Jobs.CycleMode();
-            else if (code == SelectJobs || code == SelectGame) gameEventsTab = code == SelectGame;
+            else if (code == SelectJobs || code == SelectGame || code == 14)
+            {
+                gameEventsTab = code == SelectGame;
+                scenarioTab = code == 14;
+            }
             else if (code == EditOdds && lan.Mode == LanManager.LanMode.Host) editChances = !editChances;
             else if (code >= AdjustOdds && editChances)
             {
@@ -68,8 +82,14 @@ namespace ElectricTrainsLan
         private void Print(Rect rect, string value, int size, Color color, bool left = false)
         {
             if (jobFont == null)
-                jobFont = new GUIStyle(GUI.skin.label) { padding = new RectOffset(), wordWrap = false, richText = false,
-                    fontStyle = FontStyle.Bold, clipping = TextClipping.Clip };
+                jobFont = new GUIStyle(GUI.skin.label)
+                {
+                    padding = new RectOffset(),
+                    wordWrap = false,
+                    richText = false,
+                    fontStyle = FontStyle.Bold,
+                    clipping = TextClipping.Clip
+                };
             jobFont.font = RosterFont != null ? RosterFont : GUI.skin.label.font;
             jobFont.fontSize = size;
             jobFont.normal.textColor = color;
@@ -102,8 +122,27 @@ namespace ElectricTrainsLan
 
         private void DrawEventList(Dispatch jobs, bool editing)
         {
-            JobButton(new Rect(0, 75, 518, 48), "ЗАДАНИЯ LAN", SelectJobs, !gameEventsTab);
-            JobButton(new Rect(522, 75, 518, 48), "СОБЫТИЯ ИГРЫ", SelectGame, gameEventsTab);
+            JobButton(new Rect(0, 75, 344, 48), "ЗАДАНИЯ LAN", SelectJobs, !gameEventsTab && !scenarioTab);
+            JobButton(new Rect(348, 75, 344, 48), "СЦЕНАРИИ", 14, scenarioTab);
+            JobButton(new Rect(696, 75, 344, 48), "СОБЫТИЯ ИГРЫ", SelectGame, gameEventsTab);
+            if (scenarioTab)
+            {
+                for (int i = 0; i < ScenarioHints.Length; i++)
+                {
+                    int y = 127 + i * 55, id = (int)Dispatch.Event.Fire + i;
+                    if (i % 2 == 0) Back(new Rect(0, y, 1040, 54), Pine);
+                    Print(new Rect(20, y, 301, 54), Dispatch.Titles[id], 22, Yellow, true);
+                    if (editing) DrawChanceRow(jobs, id, y - 2);
+                    else
+                    {
+                        Print(new Rect(334, y, 513, 54), ScenarioHints[i], 19, Color.white, true);
+                        bool allowed = jobs.AllowClientStart || LanManager.Instance.Mode == LanManager.LanMode.Host;
+                        JobButton(new Rect(861, y + 4, 159, 46), !jobs.Manual ? jobs.Enabled ? "Авто" : "Выкл." :
+                            allowed ? "Запустить" : "Только хост", id + Dispatch.ScenarioOffset, false, jobs.Manual && allowed);
+                    }
+                }
+                return;
+            }
             string launch = !jobs.Enabled ? "Выкл." : jobs.Manual ? "Запустить" : "Авто";
             for (int row = 0; row < 7; row++)
             {
@@ -135,17 +174,29 @@ namespace ElectricTrainsLan
         {
             var jobs = lan.Jobs;
             var camera = controls.CTRL.Minimapcamera;
-            if (camera == null || jobs.Current == Dispatch.Event.None) return;
+            if (camera == null || jobs.Current == Dispatch.Event.None || jobs.Current == Dispatch.Event.Night) return;
             var mine = jobs.Mine;
-            var focus = mine != null && !string.IsNullOrEmpty(mine.Marker) ? mine :
+            if (jobs.Current == Dispatch.Event.Lost)
+            {
+                // Discovered cars stay visible to everyone until the collector takes them.
+                for (int i = 0; i < jobs.FoundCars.Length; i++)
+                    if (jobs.FoundCars[i] is Vector3 pos)
+                        MapPin(camera, pos, "Группа №" + (i + 1), Yellow, width, height, false);
+                if (mine == null) return;
+            }
+            var focus = jobs.Scenario && mine != null ? mine : mine != null && !string.IsNullOrEmpty(mine.Marker) ? mine :
                 jobs.Board.Find(b => !b.Done && !string.IsNullOrEmpty(b.Marker));
-            if (focus == null) return;
+            if (focus == null || string.IsNullOrEmpty(focus.Marker)) return;
             bool pickup = jobs.DieselPoint >= 0 && PathAnalizer.PA?.points != null &&
                 jobs.DieselPoint < PathAnalizer.PA.points.Length;
-            DrawTargetTrack(camera, focus, width, height);
+            // Moving stock can stop between nodes. Keep the pin at its actual
+            // position instead of highlighting the next signalling point.
+            if (focus.TrackStart != focus.TrackEnd || jobs.Current != Dispatch.Event.Fire &&
+                jobs.Current != Dispatch.Event.Blizzard && jobs.Current != Dispatch.Event.Lost)
+                DrawTargetTrack(camera, focus, width, height);
             MapPin(camera, focus.Target, focus.Marker, Yellow, width, height, false);
             if (pickup)
-                MapPin(camera, PathAnalizer.PA.points[jobs.DieselPoint], "Дизельный поезд",
+                MapPin(camera, PathAnalizer.PA.points[jobs.DieselPoint], "АДМ-1.3 • ремонт сети",
                     new Color32(82, 244, 255, 255), width, height, true);
         }
 
@@ -165,7 +216,8 @@ namespace ElectricTrainsLan
             var pa = PathAnalizer.PA;
             var points = pa?.points;
             int first = focus.TrackStart, last = focus.TrackEnd;
-            if (points == null || first < 0 || last < first || last >= points.Length) return;
+            bool search = first == -2 && last == Dispatch.SearchRadius;
+            if (!search && (points == null || first < 0 || last < first || last >= points.Length)) return;
             var matrix = GUI.matrix;
             void Segment(Vector2 start, Vector2 end)
             {
@@ -173,12 +225,26 @@ namespace ElectricTrainsLan
                 float length = delta.magnitude;
                 if (length <= .01f) return;
                 GUI.matrix = AtPoint(matrix, start, Mathf.Atan2(delta.y, delta.x) * Mathf.Rad2Deg);
+                if (search)
+                {
+                    Back(new Rect(-1, -3, length + 2, 6), Pine);
+                    Back(new Rect(0, -1.5f, length, 3), Yellow);
+                    return;
+                }
                 Back(new Rect(-1, -6, length + 2, 12), new Color32(0, 54, 38, 175));
                 Back(new Rect(-1, -4, length + 2, 8), Yellow);
                 Back(new Rect(-1, -1, length + 2, 2), Color.white);
             }
             try
             {
+                if (search)
+                {
+                    Vector2 Edge(float angle) => MapPoint(camera, focus.Target +
+                        new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * last, width, height);
+                    for (int j = 0; j < 72; j++)
+                        Segment(Edge(j * Mathf.PI / 36), Edge((j + .8f) * Mathf.PI / 36));
+                    return;
+                }
                 // A wire repair has a single anchor between stations. Follow
                 // the rails on each side as far as the stopping tolerance.
                 if (first == last)
@@ -240,7 +306,7 @@ namespace ElectricTrainsLan
             }
             finally { GUI.matrix = matrix; }
             bool down = pin.y < height * .105f + 100 || (below && pin.y < height - 70);
-            float w = 184;
+            float w = Mathf.Min(width - 12, Mathf.Clamp(label.Length * 11f + 18, 184, 420));
             var box = new Rect(Mathf.Clamp(pin.x - w / 2, 6, width - w - 6), pin.y + (down ? 26 : -59), w, 33);
             if (box.y < height * .105f + 41 && box.yMax > height * .105f &&
                 Mathf.Abs(box.center.x - width / 2) < 445) box.y = height * .105f + 45;
@@ -260,6 +326,12 @@ namespace ElectricTrainsLan
             string hint = notice ? jobs.Notice : "J   •   " + (jobs.Mine?.Text ?? Dispatch.Titles[(int)jobs.Current]) +
                 (jobs.Remaining > 0 ? "   " + Clock(jobs.Remaining) : "");
             Print(new Rect(rect.x + 14, rect.y, rect.width - 28, rect.height), hint, 18, Yellow);
+            if (jobs.Scenario)
+            {
+                var line = new Rect(rect.x, rect.yMax, rect.width, 29);
+                Back(line, DarkGreen);
+                Print(line, jobs.Summary, 16, Color.white);
+            }
         }
 
         private void DrawMissions(LanManager lan, float width, float height)
@@ -284,7 +356,8 @@ namespace ElectricTrainsLan
                 else
                 {
                     Back(new Rect(0, 75, w, 48), new Color32(255, 207, 42, 255));
-                    Print(new Rect(22, 75, 980, 48), "ОБЯЗАННОСТИ" +
+                    Print(new Rect(22, 75, 980, 48), jobs.Preparing ? "ПОДГОТОВКА • " + jobs.Summary : jobs.Scenario ? jobs.Summary +
+                        (jobs.Remaining > 0 ? "   •   " + Clock(jobs.Remaining) : "") : "ОБЯЗАННОСТИ" +
                         (jobs.Remaining > 0 ? "    •    " + Clock(jobs.Remaining) : "    •    ДО ВОССТАНОВЛЕНИЯ СЕТИ"),
                         24, Pine, true);
                     int y = 131;
@@ -300,16 +373,25 @@ namespace ElectricTrainsLan
                         y += 55;
                     }
                 }
-                string info = editing ? (gameEventsTab ?
+                string info = editing ? (scenarioTab ? "Шанс за минуту • * Случайный шанс 1–5% при каждой проверке" : gameEventsTab ?
                     "Шанс за минуту   •   «Игра» — штатная частота   •   0% отключает автозапуск" :
                     "Первые два шанса — при открытии дверей, остальные — за минуту.  * По умолчанию") :
                     !jobs.Enabled ? "События отключены хостом. Свободная игра." :
                     active && jobs.Board.Exists(b => b.Owner < 0 && !b.Done) ? "Для замены перейдите в подходящий поезд. Хост назначит роль автоматически." :
                     active ? "Обязанности назначаются автоматически по доступным поездам." :
                     !jobs.Manual ? "Только автоматические события. Здесь появятся ваши обязанности." :
+                    scenarioTab && !jobs.AllowClientStart ? "Сценарии запускает только хост." :
                     "Запуск доступен любому участнику. Условия проверит хост.";
+                if (active && jobs.Current == Dispatch.Event.Lost) info = "Любой игрок может забрать любую группу. Путь доставки появится после сцепки.";
+                if (active && jobs.OfferTow) info = "Для буксировки полностью остановите локомотив с возможностью сцепки.";
                 if (!editing && jobs.Notice != null && Time.realtimeSinceStartup < jobs.NoticeUntil) info = jobs.Notice;
-                Print(new Rect(20, 574, 1000, 46), info, 21, Yellow);
+                if (jobs.Preparing && !editing) info = "Добавьте нужный поезд или пересядьте в него. Задание начнётся автоматически.";
+                if (host && !active && scenarioTab)
+                {
+                    Print(new Rect(20, 574, 638, 46), info, 19, Yellow);
+                    JobButton(new Rect(672, 574, 348, 46), jobs.AllowClientStart ? "Запуск • все игроки" : "Запуск • только хост", 15);
+                }
+                else Print(new Rect(20, 574, 1000, 46), info, 21, Yellow);
                 JobButton(new Rect(20, 629, 229, 56), "Закрыть   J", 0, true);
                 if (!active)
                 {
@@ -319,8 +401,12 @@ namespace ElectricTrainsLan
                 else
                 {
                     if (host) JobButton(new Rect(264, 629, 212, 56), "Вероятности", EditOdds);
-                    if (jobs.Mine?.Actionable == true) JobButton(new Rect(491, 629, 230, 56), "Начать ремонт", Dispatch.Action, true);
-                    if (host) JobButton(new Rect(736, 629, 284, 56), "Отменить задание", Dispatch.Cancel);
+                    if (jobs.OfferTow)
+                        JobButton(new Rect(491, 629, 230, 56), "Взять на буксир", Dispatch.AcceptTow, true, jobs.Mine == null && Dispatch.TowStopped);
+                    else if (jobs.Mine?.Actionable == true)
+                        JobButton(new Rect(491, 629, 230, 56), jobs.Scenario ? jobs.ActionName : "Начать ремонт", Dispatch.Action, true);
+                    if (host) JobButton(new Rect(736, 629, 284, 56), jobs.OfferTow ? "Без буксировки" : "Отменить задание",
+                        jobs.OfferTow ? Dispatch.SkipTow : Dispatch.Cancel);
                 }
             }
             finally { GUI.matrix = old; }

@@ -328,7 +328,8 @@ namespace ElectricTrainsLan.Game
         private void UpdateMapMarkers()
         {
             controls ctrl = controls.CTRL;
-            bool mapOpen = ctrl != null && ctrl.minimap_enabled;
+            bool mapOpen = ctrl != null && ctrl.minimap_enabled &&
+                LanManager.Instance?.Jobs.Current != LanManager.Dispatch.Event.Night;
 
             if (!mapOpen)
             {
@@ -441,7 +442,7 @@ namespace ElectricTrainsLan.Game
 
         public void DrawNameTags()
         {
-            if (!ShowNameTags || ghosts.Count == 0) return;
+            if (!ShowNameTags || ghosts.Count == 0 || LanManager.Instance?.Jobs.Current == LanManager.Dispatch.Event.Night) return;
 
             controls ctrl = controls.CTRL;
             bool mapOpen = ctrl != null && ctrl.minimap_enabled;

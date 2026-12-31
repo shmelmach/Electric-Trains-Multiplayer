@@ -11,7 +11,7 @@ namespace ElectricTrainsLan
         {
             if (!IsFreeTrainSwitchable(train) || !train.allow_train_switch || train.Real_wagon_count < 1) return -1;
             var engine = train.maintrainMirror ?? train.GetComponent<MainTrain>();
-            if (engine == null || engine.is_electric || engine.train_disabled || engine.train_collided) return -1;
+            if (engine == null || !engine.overheadwirerepair_train || engine.is_electric || engine.train_disabled || engine.train_collided) return -1;
             return train.cur;
         }
 
@@ -45,10 +45,10 @@ namespace ElectricTrainsLan
                 foreach (int id in ids)
                 {
                     var cab = Train(id).Cab;
-                    if (cab.Power != 0) continue;
+                    if (cab.Power != 0 || !cab.Wire) continue;
                     var site = routes.RandomWire(cab.Point, random);
                     if (site == null) continue;
-                    Give(Role.Repair, id, site, null, cab.Wire ? 20 : 40 + 3 * people);
+                    Give(Role.Repair, id, site, null, 20);
                     return true;
                 }
                 foreach (var reserve in ParkedDiesels(ids[0]))
@@ -57,7 +57,7 @@ namespace ElectricTrainsLan
                     var site = routes.RandomWire(reserve.point, random);
                     if (site == null) continue;
                     DieselPoint = reserve.point;
-                    Give(Role.Repair, reserve.driver, site, null, 40 + 3 * people);
+                    Give(Role.Repair, reserve.driver, site, null, 20);
                     return true;
                 }
                 return false;
@@ -75,25 +75,26 @@ namespace ElectricTrainsLan
             private void UpdateCrew(Duty repair, float now)
             {
                 var current = Train(repair.Owner);
-                if (current != null && repair.Key == current.Cab.Key && current.Cab.Power == 0 && DieselPoint < 0) return;
+                if (current != null && repair.Key == current.Cab.Key && current.Cab.Wire && current.Cab.Power == 0 && DieselPoint < 0) return;
 
                 // A switch changes the engine key. Preserve the same fault and
                 // hand the work to the first driver who can actually get there.
                 foreach (var p in lan.Players)
                 {
                     var t = Train(p.Id);
-                    if (t == null || !Suitable(repair, t.Cab) ||
-                        duties.Exists(d => d.Role == Role.Support && d.Owner == p.Id && !d.Done)) continue;
+                    if (t == null || !Suitable(repair, t.Cab)) continue;
+                    var support = duties.Find(d => d.Owner == p.Id && d.Role == Role.Support);
+                    if (support != null) support.Done = true;
                     var secure = duties.Find(d => d.Owner == p.Id && d.Role == Role.Secure);
                     if (secure != null) secure.Done = true;
                     DieselPoint = -1;
                     repair.Owner = p.Id;
                     repair.Key = t.Cab.Key;
-                    repair.Seconds = t.Cab.Wire ? 20 : 40 + 3 * people;
+                    repair.Seconds = 20;
                     repair.Work = 0;
                     repair.Started = false;
                     nextSync = 0;
-                    Message("Бригада на дизельном поезде • " + p.Name);
+                    Message("Ремонтная автомотриса • " + p.Name);
                     return;
                 }
                 if (now < nextDieselCheck && (current != null || DieselPoint < 0)) return;

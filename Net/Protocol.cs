@@ -13,7 +13,7 @@ namespace ElectricTrainsLan.Net
     /// </summary>
     public static class Protocol
     {
-        public const byte Version = 15;
+        public const byte Version = 22;
 
         public const byte MsgHello = 1;
         public const byte MsgWelcome = 2;
@@ -67,6 +67,7 @@ namespace ElectricTrainsLan.Net
         public const byte MsgDutyRequest = 48;
         public const byte MsgDutyNotice = 49;
         public const byte MsgCabFault = 50;
+        public const byte MsgVoice = 51;
 
         public const int MaxMessageSize = 64 * 1024 * 1024;
         public const int MaxWagons = 300;

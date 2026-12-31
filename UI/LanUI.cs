@@ -86,10 +86,10 @@ namespace ElectricTrainsLan
 
             var lan = LanManager.Instance;
             if (lan == null) return;
-            if ((quickChat || missionMenu) && (!lan.IsLevelReady || lan.Reconnecting)) CloseOverlay();
+            if ((quickChat || missionMenu || VoiceOpen) && (!lan.IsLevelReady || lan.Reconnecting)) CloseOverlay();
             if (Input.GetKeyDown(KeyCode.F8))
             {
-                if (quickChat || missionMenu) CloseOverlay();
+                if (quickChat || missionMenu || VoiceOpen) CloseOverlay();
                 ToggleOverlay();
             }
             else if (!quickChat && Input.GetKeyDown(KeyCode.J))
@@ -143,8 +143,10 @@ namespace ElectricTrainsLan
 
         public void CloseOverlay()
         {
+            VoiceOpen = false;
+            if (LanManager.Instance?.Radio != null) LanManager.Instance.Radio.Monitor = false;
             missionMenu = false;
-            editChances = gameEventsTab = false;
+            editChances = gameEventsTab = scenarioTab = false;
             missionClick = -1;
             quickChat = false;
             pendingAction = ActionNone;
@@ -293,6 +295,12 @@ namespace ElectricTrainsLan
             GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity,
                 new Vector3(scale, scale, 1f));
 
+            if (VoiceOpen)
+            {
+                DrawVoice(manager, Screen.width / scale, Screen.height / scale);
+                GUI.matrix = oldMatrix;
+                return;
+            }
             if (missionMenu)
             {
                 DrawMissions(manager, Screen.width / scale, Screen.height / scale);
@@ -310,6 +318,9 @@ namespace ElectricTrainsLan
             GUI.DrawTexture(panel, panelTexture, ScaleMode.StretchToFill);
             GUI.Label(new Rect(panel.x + 20f, panel.y + 14f, panel.width - 40f, 32f),
                 "Electric Trains — LAN", titleStyle);
+            if (manager.IsLevelReady && !manager.Reconnecting &&
+                GUI.Button(new Rect(panel.x + 357, panel.y + 11, 184, 36), "Голосовой чат  •  K"))
+                OpenVoice();
 
             GUILayout.BeginArea(new Rect(panel.x + 20f, panel.y + 56f,
                 panel.width - 40f, panel.height - 76f));
@@ -377,6 +388,7 @@ namespace ElectricTrainsLan
             string label = host ? "Хост" : "LAN";
             label += quality == 0 ? "  •  Нет ответа" : ping >= 0 ? "  •  " + ping + " мс" : "  •  —";
             DrawSignal(label, quality, tint, Screen.width / width);
+            DrawSpeakers(lan, width, height);
             if (absent != null) DrawBanner(width, absent + " потерял связь", new Color(1f, 0.65f, 0.45f));
 
             if (!quickChat && Input.GetKey(KeyCode.Tab) && controls.CTRL.keyboard_input_enabled &&

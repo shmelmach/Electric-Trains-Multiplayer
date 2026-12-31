@@ -211,6 +211,9 @@ namespace ElectricTrainsLan
         private readonly Dictionary<UnityEngine.Object, byte> assignedSlots = new Dictionary<UnityEngine.Object, byte>();
         private readonly HashSet<byte> activeSentSlots = new HashSet<byte>();
         private readonly HashSet<byte> movingParkedSlots = new HashSet<byte>();
+        // Native coupling changes the parent locomotive and its default livery.
+        // Towed bodies retain the original host model independently of that parent.
+        private readonly Dictionary<Rigidbody, string> towDescriptors = new Dictionary<Rigidbody, string>();
         private readonly Dictionary<Rigidbody, string> knownWagonSource = new Dictionary<Rigidbody, string>();
         private readonly Dictionary<Rigidbody, int> knownWagonTexVersion = new Dictionary<Rigidbody, int>();
         private readonly Dictionary<FreeTrain, Vector3> sceneFreeInitialPos = new Dictionary<FreeTrain, Vector3>();
@@ -255,6 +258,7 @@ namespace ElectricTrainsLan
         {
             Instance = this;
             Jobs = new Dispatch(this);
+            Radio = new Voice(this);
             ghosts = new GhostManager();
             ghosts.InterpolationDelay = InterpolationDelay;
             ghosts.ShowNameTags = ShowNameTags;
@@ -407,6 +411,7 @@ namespace ElectricTrainsLan
 
         public void StopSession(string reason)
         {
+            LanPatches.RestoreRoomTrains();
             discovery.Dispose();
             rememberOnReady = false;
             EndConnectionTracking();
@@ -476,6 +481,7 @@ namespace ElectricTrainsLan
         private void ResetLevelTracking()
         {
             Jobs.Reset();
+            Radio?.Reset();
             worldGeneration++;
             ResetAudits();
             // Compressions already in progress keep their old queue until they finish.
@@ -505,6 +511,7 @@ namespace ElectricTrainsLan
             activeSentSlots.Clear();
             movingParkedSlots.Clear();
             knownWagonSource.Clear();
+            towDescriptors.Clear();
             wheelCache.Clear();
             turntableTarget = -1;
             knownWagonTexVersion.Clear();
@@ -635,6 +642,7 @@ namespace ElectricTrainsLan
         private void Update()
         {
             if (ghosts == null) return;
+            Radio.Update();
 
             ghosts.InterpolationDelay = InterpolationDelay;
             ghosts.ShowNameTags = ShowNameTags;
@@ -2161,8 +2169,8 @@ namespace ElectricTrainsLan
                 SnowplowAnim = snowplowAnim,
                 DoorAnim = doorAnim,
                 StationSide = (sbyte)Mathf.Clamp(train.station_side_cur, -1, 1),
-                Cab = trainSlot == 0 ? new CabReport(train) : default,
-                DieselPoint = trainSlot > 0 && !train.is_electric ? train.cur : -1,
+                Cab = trainSlot == 0 ? new CabReport(train, Jobs.SearchMask(train, out int searchStamp), searchStamp) : default,
+                DieselPoint = trainSlot > 0 && !train.is_electric && train.overheadwirerepair_train ? train.cur : -1,
                 TrainName = trainName,
                 WagonVisualNames = visualNames.ToArray(),
                 WagonDoorAnims = doorAnims.ToArray(),
@@ -2241,6 +2249,7 @@ namespace ElectricTrainsLan
         public string GetOrBuildWagonDescriptor(Rigidbody body, Transform visual, int texVersion, string source)
         {
             if (body == null) return GhostTrain.BuildWagonDescriptor(null, visual, texVersion, source);
+            if (towDescriptors.TryGetValue(body, out var original)) return original;
             int id = body.GetInstanceID();
             string cachedDesc;
             int cachedTex;
@@ -2451,6 +2460,10 @@ namespace ElectricTrainsLan
                         ActivatePlayer(sender, false);
                         break;
                     }
+                    case Protocol.MsgVoice:
+                        if (levelReady && sender.Ready && !sender.Away && reader.ReadInt32() == sender.LoadId)
+                            Radio.Receive(sender.Id, reader);
+                        break;
                     case Protocol.MsgDutyRequest:
                         if (levelReady && sender.Ready && !sender.Away && reader.ReadInt32() == sender.LoadId)
                             Jobs.Request(sender.Id, reader.ReadByte(), reader.ReadInt32());
@@ -2736,7 +2749,7 @@ namespace ElectricTrainsLan
 
                         if (version != Protocol.Version)
                         {
-                            StopSession("Версия мода не совпадает с хостом");
+                            StopSession("Сетевые протоколы не совпадают. Установите одну сборку LAN-мода у всех игроков.");
                             return;
                         }
 
@@ -2775,6 +2788,9 @@ namespace ElectricTrainsLan
                         }
                         break;
                     }
+                    case Protocol.MsgVoice:
+                        if (IsLevelReady) Radio.Receive(reader.ReadByte(), reader);
+                        break;
                     case Protocol.MsgDispatch:
                         if (IsLevelReady) Jobs.Receive(reader);
                         break;
@@ -2885,6 +2901,7 @@ namespace ElectricTrainsLan
                         player.LastStateAt = snapshot.ReceivedAt;
                         player.Ready = true;
 
+                        if (Jobs.HideTowGhost(snapshot)) break;
                         TryHideUntouchedSceneDuplicate(snapshot);
                         ghosts.Apply(snapshot, player.Name);
                         if (player.Away) ghosts.Suspend(player.Id);
@@ -3718,6 +3735,7 @@ namespace ElectricTrainsLan
 
         private void ApplySwitchOnHost(ushort switchIdx, byte state, int senderId)
         {
+            if (Jobs.Jammed(switchIdx)) return;
             PathAnalizer pa = PathAnalizer.PA;
             byte[] states = GetSwitchStates(pa);
             if (states == null || switchIdx >= states.Length) return;
